@@ -105,6 +105,14 @@ class Metrics(Strict):
     # them.
     blender_version: str | None = Field(default=None, max_length=32)
 
+    # Live sessions: which installed launch profiles this machine can run, and
+    # the video encoder it proved works. Reports, not permissions: an operator
+    # still has to approve the machine (provider_nodes.session_eligible).
+    session_profiles: list[Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{1,63}$")]] = Field(
+        default_factory=list, max_length=100
+    )
+    session_encoder: str | None = Field(default=None, max_length=64)
+
 
 class RegisterRequest(Strict):
     node_id: str = NODE_ID
@@ -138,11 +146,16 @@ class OwnedNodeView(BaseModel):
     gpu_utilisation_pct: int | None
     temperature_c: int | None
     ollama_reachable: bool
+    session_eligible: bool
+    session_profiles: list[str]
+    session_encoder: str | None
+    # Set while the machine is given no work because its last jobs all failed.
+    resting_until: datetime | None = None
 
 
 class ProviderWorkView(BaseModel):
     work_id: str
-    workload: Literal["inference", "render_frame"]
+    workload: Literal["inference", "render_frame", "session"]
     node_id: str
     status: Literal["claimed", "completed", "failed", "lease_expired", "cancelled"]
     claimed_at: datetime
@@ -274,6 +287,38 @@ class ChatCompletionRequest(Strict):
     temperature: float | None = Field(default=None, ge=0, le=2)
     max_tokens: int | None = Field(default=None, ge=1, le=4096)
     stream: bool = False
+
+
+MAX_EMBED_INPUTS = 64
+
+
+class EmbeddingRequest(Strict):
+    """OpenAI-compatible, so existing client libraries work unchanged."""
+
+    model: str = Field(min_length=1, max_length=255)
+    input: Annotated[str, Field(min_length=1, max_length=32_000)] | Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=32_000)]], Field(min_length=1, max_length=MAX_EMBED_INPUTS)
+    ]
+    # OpenAI's own Python client asks for base64 unless told otherwise.
+    encoding_format: Literal["float", "base64"] = "float"
+
+
+class EmbeddingItem(BaseModel):
+    object: Literal["embedding"] = "embedding"
+    index: int
+    embedding: list[float] | str
+
+
+class EmbeddingUsage(BaseModel):
+    prompt_tokens: int
+    total_tokens: int
+
+
+class EmbeddingResponse(BaseModel):
+    object: Literal["list"] = "list"
+    data: list[EmbeddingItem]
+    model: str
+    usage: EmbeddingUsage
 
 
 class ChatCompletionMessage(BaseModel):
@@ -416,9 +461,12 @@ class JobPayload(BaseModel):
     """What the agent is being asked to run."""
 
     model: str
-    messages: list[ChatMessage]
+    messages: list[ChatMessage] = []
     temperature: float | None = None
     max_tokens: int | None = None
+    # "embed" turns `input` into vectors instead of answering `messages`.
+    task: Literal["chat", "embed"] = "chat"
+    input: list[str] = []
 
 
 class JobOffer(BaseModel):
@@ -432,6 +480,8 @@ class JobOffer(BaseModel):
     # agent can abandon work it can no longer deliver, rather than finishing a
     # job whose lease expired and whose result will be rejected.
     lease_expires_at: datetime
+    # The same moment as a duration, so a wrong clock on the agent cannot matter.
+    expires_in_s: float | None = None
 
 
 class JobClaimResponse(BaseModel):
@@ -459,12 +509,13 @@ class JobResultRequest(Strict):
     status: str = Field(min_length=1, max_length=32)
 
     content: str = Field(default="", max_length=1_000_000)
+    # One vector per input, for "embed" jobs only.
+    embeddings: list[list[float]] | None = Field(default=None, max_length=MAX_EMBED_INPUTS)
     finish_reason: str = Field(default="stop", max_length=32)
 
     # Counted by the runtime, reported as evidence. NOT a billing figure.
-    # Turning these into money is metering, which is hand-built under ADR 0002
-    # and lives in agent/core/meter.py -- currently NotImplementedError. The
-    # bounds are sanity limits on a number parsed out of another process's
+    # _settle_inference in main.py caps them before anything is charged. The
+    # bounds here are sanity limits on a number parsed out of another process's
     # JSON, in the same spirit as the GPU metrics above.
     prompt_tokens: int = Field(default=0, ge=0, le=10_000_000)
     completion_tokens: int = Field(default=0, ge=0, le=10_000_000)
@@ -546,6 +597,8 @@ OUTPUT_MAGIC: dict[str, tuple[bytes, ...]] = {
     # OpenEXR's magic number, 20000630 little-endian. Both orderings are listed
     # because the specification fixes the value and not the file's endianness.
     "exr": (b"\x76\x2f\x31\x01", b"\x01\x31\x2f\x76"),
+    # The box length comes first and varies with the brands listed in it.
+    "mp4": tuple(bytes((0, 0, 0, size)) + b"ftyp" for size in range(16, 68, 4)),
 }
 
 # How many bytes to fetch to perform that check. The longest magic above is
@@ -581,8 +634,7 @@ class RenderJobCreateRequest(Strict):
     # oversized job before a URL is minted. Verified after the fact.
     source_bytes: int = Field(ge=1, le=MAX_SOURCE_BYTES)
 
-    # The customer's stated ceiling. Recorded, not enforced -- there is no
-    # metering to enforce it against. See render_jobs.spending_limit_usd.
+    # The most this job may cost. _settle_frame stops the job when it is reached.
     spending_limit_usd: float | None = Field(default=None, ge=0, le=100_000)
 
     @field_validator("frame_end")
@@ -601,6 +653,14 @@ class RenderJobCreateRequest(Strict):
                 f"this range is {value - start + 1}"
             )
         return value
+
+
+class MediaJobCreateRequest(Strict):
+    """Convert one video. The preset is a name; the agent builds the command."""
+
+    preset: Literal["mp4-1080p", "mp4-720p", "hevc-1080p"]
+    source_bytes: int = Field(ge=1, le=MAX_SOURCE_BYTES)
+    spending_limit_usd: float | None = Field(default=None, ge=0, le=100_000)
 
 
 class RenderJobCreated(BaseModel):
@@ -646,6 +706,8 @@ class RenderJobView(BaseModel):
     frame_start: int
     frame_end: int
     output_format: str
+    # Set for a video conversion, where engine is "ffmpeg".
+    preset: str | None = None
     frame_count: int
     frames_completed: int
     frames_failed: int
@@ -703,11 +765,13 @@ class RenderFrameOffer(BaseModel):
     blender_version: str
     engine: str
     output_format: str
+    preset: str | None = None
 
     source_url: str
     output_url: str
 
     lease_expires_at: datetime
+    expires_in_s: float | None = None
 
 
 class RenderClaimResponse(BaseModel):
@@ -733,10 +797,8 @@ class RenderResultRequest(Strict):
     # upload produces exactly that report.
     output_bytes: int | None = Field(default=None, ge=0)
 
-    # Wall-clock, as measured by the agent. EVIDENCE, NOT A BILL. Turning this
-    # into an amount owed is metering, hand-built under ADR 0002, and
-    # agent/core/meter.py still raises NotImplementedError. Nothing downstream
-    # should read this as settled.
+    # Wall-clock, as measured by the agent. _settle_frame caps it by how long
+    # the frame was really held before anything is charged.
     render_seconds: float | None = Field(default=None, ge=0, le=86_400)
 
     error_code: str | None = Field(default=None, max_length=64)

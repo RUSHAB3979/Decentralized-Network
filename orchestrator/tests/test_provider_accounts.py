@@ -2,18 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from time import monotonic, sleep
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from types import SimpleNamespace
-from uuid import uuid4
 
 import psycopg
-import pytest
-from fastapi.testclient import TestClient
-from psycopg import sql
-from psycopg.conninfo import make_conninfo
 
 from orchestrator import auth, db, main
 from orchestrator.seed_users import seed
@@ -32,26 +26,6 @@ HEARTBEAT = {
     "metrics": {"ollama_reachable": True, "local_models": ["fixture:model"]},
 }
 APPROVAL = f"/v1/operator/providers/nodes/{NODE['node_id']}/inference-approval"
-
-
-@pytest.fixture
-def client(monkeypatch):
-    dsn = os.environ.get("TEST_POSTGRES_DSN")
-    if not dsn:
-        pytest.skip("set TEST_POSTGRES_DSN to run against a disposable Postgres instance")
-    name = f"provider_test_{uuid4().hex}"
-    identifier = sql.Identifier(name)
-    with psycopg.connect(dsn, autocommit=True, connect_timeout=5) as admin:
-        admin.execute(sql.SQL("CREATE SCHEMA {}").format(identifier))
-        try:
-            monkeypatch.setenv("DATABASE_URL", make_conninfo(dsn, options=f"-csearch_path={name}"))
-            monkeypatch.setenv("SIGNUPS_OPEN", "true")
-            monkeypatch.setattr(main, "_schema_error", None)
-            with TestClient(main.app) as session:
-                assert session.get("/health").status_code == 200
-                yield session
-        finally:
-            admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(identifier))
 
 
 def bearer(token: str) -> dict[str, str]:

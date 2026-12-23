@@ -278,8 +278,7 @@ ALTER TABLE users
 -- spending. This is the value nobody outside this process can influence:
 -- created_at and completed_at are both written here.
 --
--- NOT A BILL, and specifically not the fix for metering. Metering is hand-built
--- under ADR 0002 and agent/core/meter.py still raises NotImplementedError.
+-- NOT A BILL. Charges are in ledger_entries.
 -- What this closes is narrower and worth naming exactly: the provider's report
 -- is no longer the only record of how long the work took, and the reported
 -- figure is clamped against this one before it is stored.
@@ -327,10 +326,7 @@ END $$;
 -- `claimed` forever with nothing raising, which is the exact failure this
 -- repository keeps designing around.
 --
--- HAND-BUILT SEAM: the lease semantics here are the minimum needed to move a
--- request to a machine and back. Renewal, drain, partial results and crash
--- reconciliation belong to agent/core/lease.py, which is hand-built under
--- ADR 0002 and still raises NotImplementedError.
+-- Renewal and release are in orchestrator/leases.py and agent/core/lease.py.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS inference_jobs (
     job_id            TEXT PRIMARY KEY,
@@ -477,11 +473,8 @@ CREATE TABLE IF NOT EXISTS render_jobs (
     -- the client. A client-reported size is a claim; this is a measurement.
     source_bytes       BIGINT,
 
-    -- Recorded as the customer's stated ceiling. NOT enforced as money:
-    -- metering is hand-built under ADR 0002 and agent/core/meter.py still
-    -- raises NotImplementedError, so there is no amount to compare it to. It
-    -- is stored now so that the number the customer chose is not lost by the
-    -- time there is.
+    -- The most this job may cost. _settle_frame in main.py cancels what is left
+    -- of the job when the charges reach it.
     spending_limit_usd NUMERIC(10, 2),
 
     error_code         TEXT,
@@ -507,6 +500,13 @@ CREATE INDEX IF NOT EXISTS render_jobs_user_idx
 ALTER TABLE render_jobs
     ADD COLUMN IF NOT EXISTS declared_source_bytes BIGINT;
 
+-- Video conversions are render jobs with engine 'ffmpeg', one frame, no Blender
+-- version and a preset. They share the upload, lease, retry, billing and
+-- download path. The empty version is why an agent that predates them can never
+-- claim one: it matches no Blender release.
+ALTER TABLE render_jobs
+    ADD COLUMN IF NOT EXISTS preset TEXT;
+
 -- ---------------------------------------------------------------------------
 -- One row per frame. THIS is the unit of claim, lease and retry.
 --
@@ -521,13 +521,8 @@ ALTER TABLE render_jobs
 -- such affinity, so pre-assigning it would idle every other node whenever one
 -- node's queue was long.
 --
--- HAND-BUILT SEAM, unchanged from inference_jobs: the lease semantics here are
--- the minimum needed to move a frame to a machine and back. Renewal, drain and
--- crash reconciliation belong to agent/core/lease.py, which is hand-built under
--- ADR 0002 and still raises NotImplementedError. That absence costs more here
--- than it did for inference -- a lapsed lease on a chat request wastes seconds,
--- and on a frame twenty minutes into a render it wastes twenty minutes of a
--- provider's GPU and hands the same work to somebody else.
+-- Agents that renew hold a frame with a short lease, so a crash costs minutes
+-- instead of the whole render. See orchestrator/leases.py.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS render_frames (
     frame_id          TEXT PRIMARY KEY,
@@ -598,3 +593,168 @@ CREATE INDEX IF NOT EXISTS inference_jobs_provider_recent_idx
 CREATE INDEX IF NOT EXISTS render_frames_provider_recent_idx
     ON render_frames (provider_account_id, claimed_at DESC, frame_id)
     WHERE claimed_at IS NOT NULL AND provider_account_id IS NOT NULL;
+
+-- ---------------------------------------------------------------------------
+-- LIVE SESSIONS: cloud gaming and remote workstations. See docs/adr/0007.
+--
+-- Both gates default FALSE, like every other gate in this file. A live session
+-- lets a stranger drive an application on a provider's PC, so an operator turns
+-- it on one machine and one customer at a time.
+-- ---------------------------------------------------------------------------
+ALTER TABLE provider_nodes ADD COLUMN IF NOT EXISTS session_eligible BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS sessions_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- Launch profiles the machine's owner installed, by id. The orchestrator only
+-- ever names one of these ids. It never sends a path or a command.
+ALTER TABLE provider_nodes ADD COLUMN IF NOT EXISTS session_profiles TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE provider_nodes ADD COLUMN IF NOT EXISTS session_encoder TEXT;
+
+ALTER TABLE provider_node_events DROP CONSTRAINT IF EXISTS provider_node_events_event_type_check;
+ALTER TABLE provider_node_events ADD CONSTRAINT provider_node_events_event_type_check CHECK (event_type IN (
+    'inference_approved', 'inference_paused', 'node_credential_revoked',
+    'sessions_approved', 'sessions_paused', 'sessions_quarantined'
+));
+
+CREATE TABLE IF NOT EXISTS session_titles (
+    title_id     TEXT PRIMARY KEY CHECK (title_id ~ '^[a-z0-9][a-z0-9-]{1,63}$'),
+    kind         TEXT        NOT NULL CHECK (kind IN ('game', 'workstation', 'test')),
+    name         TEXT        NOT NULL,
+    publisher    TEXT        NOT NULL,
+    summary      TEXT        NOT NULL DEFAULT '',
+    min_vram_mb  INTEGER     NOT NULL DEFAULT 0,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Rights evidence, append-only. The newest row decides, so a title can be
+-- suspended at once and the history of who approved what is never overwritten.
+CREATE TABLE IF NOT EXISTS title_approvals (
+    approval_id       BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    title_id          TEXT        NOT NULL REFERENCES session_titles(title_id),
+    rights_basis      TEXT        NOT NULL CHECK (rights_basis IN (
+        'project_owned', 'open_licence', 'written_permission', 'platform_program',
+        'counsel_approved', 'internal_demo_only', 'blocked')),
+    commercial_status TEXT        NOT NULL CHECK (commercial_status IN ('approved', 'conditional', 'blocked')),
+    evidence          TEXT        NOT NULL,
+    reviewer          TEXT        NOT NULL,
+    expires_at        TIMESTAMPTZ,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS title_approvals_latest_idx ON title_approvals (title_id, approval_id DESC);
+
+-- The one title this project owns outright: a moving test picture drawn by the
+-- agent itself. It proves a host can stream before any game is involved.
+INSERT INTO session_titles (title_id, kind, name, publisher, summary)
+VALUES ('stream-test', 'test', 'Stream test', 'GPUOrbit',
+        'A moving test picture that reacts to your mouse and keys. Checks video, input and delay.')
+ON CONFLICT (title_id) DO NOTHING;
+INSERT INTO title_approvals (title_id, rights_basis, commercial_status, evidence, reviewer)
+SELECT 'stream-test', 'project_owned', 'approved', 'Drawn by agent/sessions; no third-party content.', 'schema.sql'
+WHERE NOT EXISTS (SELECT 1 FROM title_approvals WHERE title_id = 'stream-test');
+
+-- One row per session. There is no status column: orchestrator/sessions.py
+-- derives the state from these timestamps, so nothing has to be running for a
+-- vanished host or a time limit to take effect.
+CREATE TABLE IF NOT EXISTS live_sessions (
+    session_id              TEXT PRIMARY KEY,
+    user_id                 TEXT        NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    title_id                TEXT        NOT NULL REFERENCES session_titles(title_id),
+    ice_policy              TEXT        NOT NULL CHECK (ice_policy IN ('relay', 'all')),
+    max_minutes             INTEGER     NOT NULL CHECK (max_minutes BETWEEN 1 AND 480),
+    price_micros_per_hour   BIGINT      NOT NULL CHECK (price_micros_per_hour >= 0),
+    node_id                 TEXT,
+    provider_account_id     TEXT REFERENCES provider_accounts(provider_account_id) ON DELETE SET NULL,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+    queue_expires_at        TIMESTAMPTZ NOT NULL,
+    claimed_at              TIMESTAMPTZ,
+    lease_expires_at        TIMESTAMPTZ,
+    -- Last moment each end proved it was connected. Billing never runs past
+    -- the earlier of the two.
+    host_connected_at       TIMESTAMPTZ,
+    client_connected_at     TIMESTAMPTZ,
+    live_at                 TIMESTAMPTZ,
+    client_seen_at          TIMESTAMPTZ,
+    end_requested_at        TIMESTAMPTZ,
+    end_reason              TEXT,
+    ended_at                TIMESTAMPTZ,
+    -- The host's evidence that the application is gone. A lapsed lease ends the
+    -- session; it does not prove the process stopped.
+    cleaned_at              TIMESTAMPTZ,
+    host_stats              JSONB,
+    client_stats            JSONB
+);
+CREATE INDEX IF NOT EXISTS live_sessions_user_idx ON live_sessions (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS live_sessions_provider_idx ON live_sessions (provider_account_id, claimed_at DESC);
+CREATE INDEX IF NOT EXISTS live_sessions_queue_idx ON live_sessions (created_at) WHERE node_id IS NULL AND end_requested_at IS NULL;
+-- One session per machine until it is proven clean, whatever the code does.
+CREATE UNIQUE INDEX IF NOT EXISTS live_sessions_one_per_node_idx ON live_sessions (node_id)
+    WHERE node_id IS NOT NULL AND cleaned_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS session_signals (
+    signal_id   BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    session_id  TEXT        NOT NULL REFERENCES live_sessions(session_id) ON DELETE CASCADE,
+    sender      TEXT        NOT NULL CHECK (sender IN ('host', 'client')),
+    kind        TEXT        NOT NULL CHECK (kind IN ('offer', 'answer', 'candidate', 'restart')),
+    payload     JSONB       NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS session_signals_inbox_idx ON session_signals (session_id, sender, signal_id);
+
+-- ---------------------------------------------------------------------------
+-- MONEY RECORDS. See orchestrator/ledger.py. No real payment is connected: the
+-- amounts are test credits until a payment provider and the legal gates in
+-- docs/Plans/plan.md are in place.
+--
+-- Amounts are whole micro-dollars (1,000,000 = $1). Never floats: rounding
+-- drift in a bill is a number that looks right.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS prices (
+    price_id       BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    work_kind      TEXT        NOT NULL,
+    unit           TEXT        NOT NULL,
+    amount_micros  BIGINT      NOT NULL CHECK (amount_micros >= 0),
+    per_units      BIGINT      NOT NULL CHECK (per_units > 0),
+    effective_from TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS prices_latest_idx ON prices (work_kind, unit, effective_from DESC, price_id DESC);
+INSERT INTO prices (work_kind, unit, amount_micros, per_units)
+SELECT * FROM (VALUES
+    ('inference', 'input_token',  50000::bigint, 1000000::bigint),
+    ('inference', 'output_token', 100000, 1000000),
+    ('render',    'gpu_ms',       400000, 3600000),
+    ('session',   'second',       460000, 3600)
+) AS seed(work_kind, unit, amount_micros, per_units)
+WHERE NOT EXISTS (SELECT 1 FROM prices);
+
+CREATE TABLE IF NOT EXISTS ledger_entries (
+    entry_id            BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    entry_type          TEXT        NOT NULL CHECK (entry_type IN (
+        'credit_grant', 'customer_charge', 'provider_earning', 'platform_fee',
+        'customer_refund', 'provider_reversal', 'fee_reversal')),
+    work_kind           TEXT        NOT NULL,
+    work_id             TEXT        NOT NULL,
+    -- Which part of the work: 'input_token', 'second', or 'total' for shares.
+    line                TEXT        NOT NULL,
+    -- Not foreign keys. Closing an account must not erase what it was charged.
+    user_id             TEXT,
+    provider_account_id TEXT,
+    units               BIGINT,
+    price_micros        BIGINT,
+    price_per_units     BIGINT,
+    amount_micros       BIGINT      NOT NULL CHECK (amount_micros >= 0),
+    note                TEXT,
+    -- The operator behind a manual entry. Never shown to customers.
+    recorded_by         TEXT,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- The same work can be settled any number of times and is counted once.
+    UNIQUE (work_kind, work_id, entry_type, line)
+);
+CREATE INDEX IF NOT EXISTS ledger_entries_user_idx ON ledger_entries (user_id, entry_id DESC);
+CREATE INDEX IF NOT EXISTS ledger_entries_provider_idx ON ledger_entries (provider_account_id, entry_id DESC);
+
+CREATE OR REPLACE FUNCTION ledger_is_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'ledger entries are never changed; add a correcting entry';
+END $$;
+DROP TRIGGER IF EXISTS ledger_entries_append_only ON ledger_entries;
+CREATE TRIGGER ledger_entries_append_only BEFORE UPDATE OR DELETE ON ledger_entries
+    FOR EACH ROW EXECUTE FUNCTION ledger_is_append_only();

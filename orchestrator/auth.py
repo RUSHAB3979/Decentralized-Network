@@ -175,11 +175,8 @@ def issue_node_token() -> tuple[str, str]:
     """Return `(secret, digest)` for a provider node's transport credential.
 
     HAND-BUILT SEAM. This proves a claim-work request came from the machine that
-    registered, and nothing more. Storage on the agent side, rotation, and
-    binding the credential to the hardware are agent/core/creds.py's job -- that
-    module is hand-built under ADR 0002 and still raises NotImplementedError.
-    Until it lands, the agent keeps this secret in a plaintext file, and that is
-    a known gap rather than an oversight.
+    registered, and nothing more. The agent keeps the secret encrypted with
+    Windows DPAPI in agent/core/creds.py. It is not bound to the hardware.
     """
     secret = f"{NODE_TOKEN_MARKER}{secrets.token_urlsafe(32)}"
     return secret, hash_token(secret)

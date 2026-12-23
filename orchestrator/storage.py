@@ -440,5 +440,5 @@ def source_key(job_id: str) -> str:
 
 
 def frame_key(job_id: str, frame_number: int, output_format: str) -> str:
-    extension = "exr" if output_format == "exr" else "png"
+    extension = output_format if output_format in ("exr", "mp4") else "png"
     return f"renders/{job_id}/frames/{frame_number:06d}.{extension}"
