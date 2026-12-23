@@ -1,0 +1,204 @@
+"""Convert one customer video with FFmpeg.
+
+The file is a stranger's, and FFmpeg will follow references inside a file to
+other files. A playlist renamed to .mp4 could otherwise read this machine's
+documents and hand them back as "video". So the formats are an allow-list with
+no playlist types in it, and the only protocol allowed is a plain local file.
+
+This is not a sandbox. A bug in FFmpeg's own decoders is still a bug on this
+machine, which is why media work needs the same owner approval as rendering.
+
+The command is built here from a preset name. Nothing the server or customer
+sends becomes a command-line argument.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from collections.abc import Callable
+from functools import cache
+from pathlib import Path
+
+import httpx
+
+from agent import winproc
+from agent.runtime import blender
+from agent.sessions.launcher import Contained, LaunchError
+
+PROBE_TIMEOUT_S = 30.0
+TIMEOUT_S = 6 * 60 * 60.0
+MAX_OUTPUT_BYTES = 2 * 1024 * 1024 * 1024  # The orchestrator refuses more.
+SAFE_INPUT = [
+    "-protocol_whitelist", "file",
+    "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,flv,asf,mxf",
+]
+# (codec family, longest edge limits)
+PRESETS = {
+    "mp4-1080p": ("h264", 1920, 1080),
+    "mp4-720p": ("h264", 1280, 720),
+    "hevc-1080p": ("hevc", 1920, 1080),
+}
+QUALITY = {
+    "h264_nvenc": ["-preset", "p5", "-rc", "vbr", "-cq", "23", "-b:v", "0"],
+    "hevc_nvenc": ["-preset", "p5", "-rc", "vbr", "-cq", "26", "-b:v", "0", "-tag:v", "hvc1"],
+    "libx264": ["-preset", "medium", "-crf", "21"],
+    "libx265": ["-preset", "medium", "-crf", "24", "-tag:v", "hvc1"],
+}
+
+
+class MediaError(RuntimeError):
+    """The file could not be converted."""
+
+
+def tools() -> tuple[Path, Path] | None:
+    """FFmpeg and its companion ffprobe, or None. FFMPEG_PATH overrides PATH."""
+    configured = os.getenv("FFMPEG_PATH")
+    found = Path(configured) if configured else shutil.which("ffmpeg")
+    if not found or not Path(found).is_file():
+        return None
+    ffmpeg = Path(found)
+    ffprobe = ffmpeg.with_name("ffprobe" + ffmpeg.suffix)
+    return (ffmpeg, ffprobe) if ffprobe.is_file() else None
+
+
+@cache
+def encoder(ffmpeg: Path, family: str) -> str | None:
+    """The first encoder that really encodes here.
+
+    FFmpeg lists NVENC on machines with no NVIDIA card, so each candidate has
+    to produce a few frames before it is believed.
+    """
+    software = {"h264": "libx264", "hevc": "libx265"}[family]
+    for name in (f"{family}_nvenc", software):
+        command = [
+            str(ffmpeg), "-hide_banner", "-nostdin", "-v", "error", "-f", "lavfi",
+            "-i", "testsrc2=size=320x240:rate=30", "-frames:v", "5", "-c:v", name, "-f", "null", "-",
+        ]
+        try:
+            if winproc.run(command, timeout=PROBE_TIMEOUT_S, check=False).returncode == 0:
+                return name
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def available() -> bool:
+    found = tools()
+    return bool(found and encoder(found[0], "h264") and encoder(found[0], "hevc"))
+
+
+def inspect(ffprobe: Path, path: Path, *, untrusted: bool) -> tuple[float, bool]:
+    """How long a file plays, and whether it has a picture."""
+    command = [
+        str(ffprobe), "-v", "error", *(SAFE_INPUT if untrusted else []),
+        "-show_entries", "format=duration:stream=codec_type", "-of", "json", str(path),
+    ]
+    try:
+        done = winproc.run(command, timeout=PROBE_TIMEOUT_S, check=False)
+        found = json.loads(done.stdout or "{}")
+        seconds = float(found.get("format", {}).get("duration") or 0)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise MediaError(f"the file could not be read: {type(exc).__name__}") from exc
+    if done.returncode != 0:
+        raise MediaError("the file is not a video this machine accepts")
+    return seconds, any(s.get("codec_type") == "video" for s in found.get("streams", []))
+
+
+def command(ffmpeg: Path, source: Path, output: Path, preset: str) -> list[str]:
+    if preset not in PRESETS:
+        raise MediaError("this machine does not know that preset")
+    family, wide, high = PRESETS[preset]
+    codec = encoder(ffmpeg, family)
+    if codec is None:
+        raise MediaError(f"no working {family} encoder")
+    # A portrait video gets the same limits turned on their side.
+    fit = (
+        f"scale=w='min(iw,if(gte(iw,ih),{wide},{high}))':h='min(ih,if(gte(iw,ih),{high},{wide}))'"
+        ":force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p"
+    )
+    return [
+        str(ffmpeg), "-hide_banner", "-nostdin", "-v", "error", "-y", *SAFE_INPUT, "-i", str(source),
+        "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1", "-vf", fit,
+        "-c:v", codec, *QUALITY[codec], "-c:a", "aac", "-b:a", "160k", "-ac", "2",
+        "-movflags", "+faststart", "-fs", str(MAX_OUTPUT_BYTES), "-f", "mp4", str(output),
+    ]
+
+
+def _download(client: httpx.Client, url: str, path: Path) -> None:
+    size = 0
+    with client.stream("GET", url, timeout=blender.DOWNLOAD_TIMEOUT_S) as response, path.open("wb") as file:
+        response.raise_for_status()
+        for chunk in response.iter_bytes():
+            size += len(chunk)
+            if size > blender.MAX_SOURCE_BYTES:
+                raise MediaError("the source file is over the size limit")
+            file.write(chunk)
+
+
+def _run(argv: list[str], work: Path, cancel: threading.Event | None) -> None:
+    log_path = work / "ffmpeg.log"
+    with log_path.open("wb") as log:
+        try:
+            program = Contained(argv, work, stderr=log)
+        except LaunchError as exc:
+            raise MediaError(str(exc)) from exc
+        problem, started = None, time.monotonic()
+        while program.process.poll() is None:
+            if cancel is not None and cancel.is_set():
+                problem = "the job is no longer assigned to this machine"
+            elif time.monotonic() - started > TIMEOUT_S:
+                problem = "the conversion took too long"
+            if problem:
+                break
+            time.sleep(0.2)
+        code = program.process.poll()
+        if not program.stop():
+            raise MediaError("FFmpeg could not be stopped")
+    if problem:
+        raise MediaError(problem)
+    if code != 0:
+        raise MediaError(f"FFmpeg exited with code {code}: {blender._last_log_line(log_path)[:300]}")
+
+
+def transcode(
+    preset: str, source_url: str, output_url: str | Callable[[], str], *,
+    cancel: threading.Event | None = None, storage: httpx.Client | None = None,
+) -> tuple[int, float]:
+    """Download, convert and upload. Returns (bytes uploaded, seconds spent converting)."""
+    found = tools()
+    if not found:
+        raise MediaError("FFmpeg is not installed")
+    ffmpeg, ffprobe = found
+    work = Path(tempfile.mkdtemp(prefix="gpu-provider-media-"))
+    client = storage or httpx.Client()
+    try:
+        source, output = work / "source", work / "output.mp4"
+        _download(client, source_url, source)
+        expected, has_picture = inspect(ffprobe, source, untrusted=True)
+        if not has_picture:
+            raise MediaError("the file has no video in it")
+        argv = command(ffmpeg, source, output, preset)
+        started = time.monotonic()
+        _run(argv, work, cancel)
+        seconds = time.monotonic() - started
+        # FFmpeg exits 0 on a damaged file it gave up on halfway, and when it
+        # reaches the size limit. Both look like success until someone watches.
+        got, _ = inspect(ffprobe, output, untrusted=False)
+        if got <= 0 or expected - got > max(1.0, expected * 0.02):
+            raise MediaError(f"the result plays for {got:.1f}s but the original for {expected:.1f}s")
+        size = output.stat().st_size
+        client.put(
+            output_url() if callable(output_url) else output_url, content=blender._file_chunks(output),
+            headers={"Content-Length": str(size)}, timeout=blender.UPLOAD_TIMEOUT_S,
+        ).raise_for_status()
+        return size, seconds
+    finally:
+        if storage is None:
+            client.close()
+        blender._remove_work_dir(work)

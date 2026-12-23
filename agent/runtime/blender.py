@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import httpx
@@ -35,6 +35,8 @@ VERSION_TIMEOUT_S = 10.0
 DOWNLOAD_TIMEOUT_S = 600.0
 UPLOAD_TIMEOUT_S = 600.0
 TREE_KILL_TIMEOUT_S = 15.0
+# How quickly a running render notices that its frame was taken away.
+CANCEL_CHECK_S = 1.0
 
 # A scene can legitimately be hundreds of megabytes once textures are packed
 # into it. Two GiB leaves room for those projects while still bounding what an
@@ -404,8 +406,9 @@ def render_frame(
     output_format: str,
     frame_number: int,
     source_url: str,
-    output_url: str,
+    output_url: str | Callable[[], str],
     job_id: str | None = None,
+    cancel: threading.Event | None = None,
     storage: httpx.Client | None = None,
 ) -> tuple[int, float]:
     """Download, render and upload one frame; return bytes and wall-clock seconds.
@@ -414,6 +417,11 @@ def render_frame(
     that a caller which does not supply one keeps the old behaviour -- a fresh
     download into the disposable directory -- rather than sharing a cache slot
     with an unrelated job under a key of None.
+
+    `output_url` may be a function, asked only when the upload starts. Upload
+    links expire with the lease, so a render longer than one lease needs the
+    newest link rather than the one it was claimed with. `cancel` stops Blender
+    early once the frame is no longer this machine's.
     """
     work_dir = Path(tempfile.mkdtemp(prefix="gpu-provider-blender-"))
     owns_client = storage is None
@@ -525,23 +533,31 @@ def render_frame(
                 ),
                 start_new_session=os.name != "nt",
             )
-            try:
-                process.wait(timeout=render_timeout)
-            except subprocess.TimeoutExpired as exc:
-                _kill_process_tree(process)
+            while True:
+                left = started + render_timeout - time.monotonic()
                 try:
-                    process.wait(timeout=TREE_KILL_TIMEOUT_S)
-                except subprocess.TimeoutExpired:
-                    process.kill()
+                    process.wait(timeout=max(0.0, min(CANCEL_CHECK_S, left)))
+                    break
+                except subprocess.TimeoutExpired as exc:
+                    cancelled = cancel is not None and cancel.is_set()
+                    if not cancelled and time.monotonic() - started < render_timeout:
+                        continue
+                    _kill_process_tree(process)
                     try:
                         process.wait(timeout=TREE_KILL_TIMEOUT_S)
-                    except subprocess.TimeoutExpired as stuck:
-                        raise BlenderError(
-                            f"Blender could not be terminated for frame {frame_number}"
-                        ) from stuck
-                raise BlenderError(
-                    f"frame {frame_number} exceeded the render timeout"
-                ) from exc
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        try:
+                            process.wait(timeout=TREE_KILL_TIMEOUT_S)
+                        except subprocess.TimeoutExpired as stuck:
+                            raise BlenderError(
+                                f"Blender could not be terminated for frame {frame_number}"
+                            ) from stuck
+                    raise BlenderError(
+                        f"frame {frame_number} is no longer assigned to this machine"
+                        if cancelled
+                        else f"frame {frame_number} exceeded the render timeout"
+                    ) from exc
         render_seconds = max(0.0, time.monotonic() - started)
 
         # Blender's human-readable progress line is not a stable protocol: its
@@ -568,7 +584,7 @@ def render_frame(
         output = outputs[0]
         output_bytes = output.stat().st_size
         upload = active.put(
-            output_url,
+            output_url() if callable(output_url) else output_url,
             content=_file_chunks(output),
             headers={"Content-Length": str(output_bytes)},
             timeout=UPLOAD_TIMEOUT_S,
@@ -581,7 +597,7 @@ def render_frame(
 
         # This wall-clock measurement is evidence about what happened on this
         # machine, not a bill. Trusted metering is hand-built elsewhere and is
-        # intentionally still unwritten under ADR 0002.
+        # kept in agent/core/meter.py, and billing is the orchestrator's.
         return output_bytes, render_seconds
     finally:
         try:

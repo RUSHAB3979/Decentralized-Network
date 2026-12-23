@@ -1,0 +1,10 @@
+# Only for machines that host live sessions. Everything else runs without it.
+#
+# Separate from requirements.txt because it is large and is not in the packaged
+# .exe. It gives the agent no new reach: the stream talks to the relay the
+# orchestrator names, and to nothing else.
+#
+# Windows and macOS wheels only. On Linux, install GStreamer 1.24 or newer with
+# its Python bindings from the distribution, and point SESSION_PYTHON at a
+# Python that can import them.
+gstreamer-bundle==1.28.10; sys_platform == "win32"

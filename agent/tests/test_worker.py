@@ -14,6 +14,7 @@ providers has to delete an assertion to do it.
 
 from __future__ import annotations
 
+import json
 import threading
 from pathlib import Path
 
@@ -76,8 +77,6 @@ def test_run_sends_the_job_to_the_local_runtime():
     def handler(request: httpx.Request) -> httpx.Response:
         captured["url"] = str(request.url)
         captured["headers"] = dict(request.headers)
-        import json
-
         captured["body"] = json.loads(request.content)
         return _ollama_response(request)
 
@@ -110,8 +109,6 @@ def test_absent_options_are_omitted_rather_than_sent_as_null():
     captured = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        import json
-
         captured["body"] = json.loads(request.content)
         return _ollama_response(request)
 
@@ -239,6 +236,8 @@ def test_the_loop_waits_between_empty_claims(monkeypatch):
     calls = {"claims": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/providers/sessions/claim":
+            return httpx.Response(200, json={"session": None, "poll_interval_s": 7})
         calls["claims"] += 1
         return httpx.Response(200, json={"job": None, "poll_interval_s": 7})
 
@@ -312,6 +311,8 @@ def test_no_output_render_is_reported_as_failed(monkeypatch):
     }
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/providers/sessions/claim":
+            return httpx.Response(200, json={"session": None, "poll_interval_s": 3})
         if request.url.path == "/providers/work/claim":
             return httpx.Response(200, json={"job": None, "poll_interval_s": 5})
         if request.url.path == "/providers/render/claim":
@@ -324,7 +325,7 @@ def test_no_output_render_is_reported_as_failed(monkeypatch):
             return httpx.Response(200)
         raise AssertionError(f"unexpected request: {request.method} {request.url}")
 
-    def no_output(self, claimed):
+    def no_output(self, claimed, **_kwargs):
         raise worker.blender.BlenderError("Blender produced no output for frame 12")
 
     monkeypatch.setattr(worker.Worker, "run_render", no_output)
@@ -362,6 +363,8 @@ def test_inference_claim_prevents_a_second_render_claim(monkeypatch):
     calls = {"inference_claim": 0, "render_claim": 0, "inference_result": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/providers/sessions/claim":
+            return httpx.Response(200, json={"session": None, "poll_interval_s": 3})
         if request.url.path == "/providers/work/claim":
             calls["inference_claim"] += 1
             return httpx.Response(200, json={"job": _job(), "poll_interval_s": 3})
@@ -405,3 +408,26 @@ def test_inference_claim_prevents_a_second_render_claim(monkeypatch):
         "render_claim": 0,
         "inference_result": 1,
     }
+
+
+@pytest.mark.parametrize(("runtime_reply", "expected"), [
+    ({"done": True, "done_reason": "length"}, "length"), ({"done": True, "done_reason": "stop"}, "stop"), ({"done": True}, "stop"),
+])
+def test_an_answer_cut_off_by_the_limit_says_so(runtime_reply, expected):
+    w = worker.Worker(ProviderState(), _FakeSupervisor(), base_url="https://orch.invalid")
+    with httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=runtime_reply))) as runtime:
+        assert w.run({"payload": {"model": "m", "messages": []}}, runtime=runtime)["finish_reason"] == expected
+
+
+def test_an_embedding_job_asks_for_vectors_and_never_cuts_long_text():
+    asked = []
+
+    def ollama(request):
+        asked.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"embeddings": [[0.5, 1.5]], "prompt_eval_count": 4})
+
+    w = worker.Worker(ProviderState(), _FakeSupervisor(), base_url="https://orch.invalid")
+    with httpx.Client(transport=httpx.MockTransport(ollama)) as runtime:
+        result = w.run({"payload": {"model": "e", "task": "embed", "input": ["hello"], "messages": []}}, runtime=runtime)
+    assert asked == [("/api/embed", {"model": "e", "input": ["hello"], "truncate": False})]
+    assert result["embeddings"] == [[0.5, 1.5]] and result["prompt_tokens"] == 4 and result["completion_tokens"] == 0

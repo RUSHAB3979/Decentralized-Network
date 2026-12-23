@@ -1,4 +1,4 @@
-"""Claims inference or render work and runs it on this machine.
+"""Claims live sessions, inference or render work and runs it on this machine.
 
 This is the thread that makes a provider actually earn. Everything before it --
 registration, heartbeat, telemetry -- only told the marketplace this machine
@@ -31,10 +31,11 @@ request sharing the GPU evict each other's memory, both can still return the
 right answer, and total throughput collapses. Nothing raises. One at a time is
 the version whose behaviour is obvious.
 
-It also does not renew a lease. If a job takes longer than the orchestrator's
-lease window the work is handed to somebody else and this agent's result is
-rejected with a 409, which it logs and drops. Renewal, drain and partial results
-belong to agent/core/lease.py, which is hand-built and still unwritten.
+Holding the work
+----------------
+Claims are leases, renewed by agent/core/lease.py while the work runs. A machine
+that disappears frees its work within about 90 seconds. If the lease is lost
+anyway, a render is stopped and an answer is dropped: somebody else has the job.
 """
 
 from __future__ import annotations
@@ -42,13 +43,18 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 import httpx
 
 from agent import identity
+from agent.core import meter
+from agent.core.lease import Lease, LeaseKeeper, release
 from agent.enrolment import Enrolment
-from agent.runtime import blender
+from agent.runtime import blender, media
 from agent.runtime.ollama import OllamaSupervisor
+from agent.sessions import host as session_host
 from agent.state import ProviderState, Status
 
 # The claim endpoint returns immediately, so this only has to cover a slow
@@ -109,15 +115,58 @@ class Worker:
         # version this worker will actually run is the same one the orchestrator
         # was told about. Two independent probes could disagree.
         self.blender_binary, self.blender_version = blender.installation()
+        self.converts_media = media.available()
+        self.sessions = session_host.SessionHost(self.base_url, self.node_id, self.enrolment.token)
+        # A session left over from a crash blocks every other claim until it is
+        # answered for, so it is asked about once even if streaming is off now.
+        self._leftovers_checked = False
+        self._held: Lease | None = None
 
-    def _claim(self, client: httpx.Client, path: str, item_key: str) -> dict | None:
+    def _post(self, path: str, timeout: float, body: dict | None) -> httpx.Response:
+        """One authenticated POST, for the lease thread and for shutdown."""
+        token = self.enrolment.token()
+        if not token:
+            raise httpx.TransportError("this machine is not enrolled")
+        return httpx.post(
+            f"{self.base_url}{path}", params={"node_id": self.node_id}, json=body,
+            headers={"Authorization": f"Bearer {token}"}, follow_redirects=False, timeout=timeout,
+        )
+
+    @contextmanager
+    def holding(
+        self, kind: str, work_id: str, offer: dict, asked_at: float,
+        on_renewed: Callable[[dict], None] | None = None,
+    ) -> Iterator[threading.Event]:
+        """Keep a claim alive for the block. Yields the event set if it is lost."""
+        seconds = offer.get("expires_in_s")
+        if not seconds:  # An older orchestrator, with one long fixed lease.
+            yield threading.Event()
+            return
+        self._held = Lease.starting(kind, work_id, float(seconds), asked_at)
+        try:
+            with LeaseKeeper(self._post, self._held, on_renewed=on_renewed) as keeper:
+                yield keeper.lost
+        finally:
+            self._held = None
+
+    def hand_back(self) -> None:
+        """Give up unfinished work now. Called while the app is closing."""
+        held = self._held
+        if held:
+            release(self._post, held)
+
+    def _claim(self, client: httpx.Client, path: str, item_key: str, **params: str) -> dict | None:
+        """Ask one claim endpoint for its item."""
+        return (self._ask(client, path, **params) or {}).get(item_key)
+
+    def _ask(self, client: httpx.Client, path: str, **params: str) -> dict | None:
         """Ask one claim endpoint, sharing credential and pacing semantics."""
         token = self.enrolment.token()
         if not token:
             return None
         response = client.post(
             f"{self.base_url}{path}",
-            params={"node_id": self.node_id},
+            params={"node_id": self.node_id, "renews": "true", **params},
             headers={"Authorization": f"Bearer {token}"},
             follow_redirects=False,
             timeout=CLAIM_TIMEOUT_S,
@@ -134,7 +183,21 @@ class Worker:
         interval = body.get("poll_interval_s")
         if isinstance(interval, (int, float)) and interval > 0:
             self.poll_interval = float(interval)
-        return body.get(item_key)
+        return body
+
+    def claim_session(self, client: httpx.Client) -> dict | None:
+        """Ask for a live session, answering first for any that was left open."""
+        if self._leftovers_checked and not session_host.capability().titles:
+            return None
+        body = self._ask(client, "/providers/sessions/claim")
+        if body is None:
+            return None
+        self._leftovers_checked = True
+        if body.get("cleanup"):
+            self._leftovers_checked = False
+            self.sessions.recover(body["cleanup"])
+            return None
+        return body.get("session")
 
     def claim(self, client: httpx.Client) -> dict | None:
         """Ask for an inference job. `None` means no work, which is normal.
@@ -142,16 +205,16 @@ class Worker:
         Also records the server's requested poll interval in `self.poll_interval`
         so the caller can pace itself from it.
         """
-        return self._claim(client, "/providers/work/claim", "job")
+        return self._claim(client, "/providers/work/claim", "job", embeds="true")
 
     def claim_render(self, client: httpx.Client) -> dict | None:
-        """Ask for one frame only when this process proved Blender is usable."""
-        if self.blender_binary is None or self.blender_version is None:
+        """Ask only when this process proved Blender or FFmpeg is usable."""
+        if self.blender_version is None and not self.converts_media:
             # Not calling the endpoint is stronger than claiming and then
             # failing: the latter burns a lease and makes the customer wait for
             # it to lapse before a real render node gets the frame.
             return None
-        return self._claim(client, "/providers/render/claim", "frame")
+        return self._claim(client, "/providers/render/claim", "frame", media=str(self.converts_media).lower())
 
     def run(self, job: dict, runtime: httpx.Client | None = None) -> dict:
         """Execute one job against the local runtime and shape the result.
@@ -167,6 +230,7 @@ class Worker:
         test failure and takes a while to recognise.
         """
         payload = job.get("payload") or {}
+        embed = payload.get("task") == "embed"
         options: dict[str, float | int] = {}
         if payload.get("temperature") is not None:
             options["temperature"] = payload["temperature"]
@@ -180,12 +244,16 @@ class Worker:
         }
         if options:
             body["options"] = options
+        if embed:
+            # truncate=False: a text too long for the model has to fail. The
+            # default cuts it and returns a vector for half the text.
+            body = {"model": body["model"], "input": payload.get("input") or [], "truncate": False}
 
         owns_client = runtime is None
         active = runtime or httpx.Client()
         try:
             response = active.post(
-                f"{self.supervisor.host}/api/chat", json=body, timeout=RUN_TIMEOUT_S
+                f"{self.supervisor.host}/api/{'embed' if embed else 'chat'}", json=body, timeout=RUN_TIMEOUT_S
             )
             response.raise_for_status()
             result = response.json()
@@ -200,10 +268,11 @@ class Worker:
         return {
             "status": "completed",
             "content": str(message.get("content") or ""),
-            "finish_reason": "stop" if result.get("done", True) else "length",
+            # "length" means the answer was cut off by the token limit.
+            "finish_reason": "length" if result.get("done_reason") == "length" or not result.get("done", True) else "stop",
             # Reported exactly as the runtime counted them. This agent does not
-            # interpret, round, or price them -- that is metering, it is
-            # hand-built under ADR 0002, and it lives in agent/core/meter.py.
+            # interpret, round, or price them. The orchestrator does, and caps
+            # them by the text it actually received.
             "prompt_tokens": max(0, int(result.get("prompt_eval_count") or 0)),
             "completion_tokens": max(0, int(result.get("eval_count") or 0)),
             "total_duration_ms": (
@@ -211,10 +280,19 @@ class Worker:
                 if isinstance(duration_ns, int)
                 else None
             ),
+            **({"embeddings": result.get("embeddings") or []} if embed else {}),
         }
 
-    def run_render(self, frame: dict, storage: httpx.Client | None = None) -> dict:
-        """Execute one frame and shape the render result wire body."""
+    def run_render(
+        self, frame: dict, storage: httpx.Client | None = None, *,
+        output_url: Callable[[], str] | None = None, cancel: threading.Event | None = None,
+    ) -> dict:
+        """Execute one frame or one video and shape the result wire body."""
+        if frame["engine"] == "ffmpeg":
+            output_bytes, seconds = media.transcode(
+                frame["preset"], frame["source_url"], output_url or frame["output_url"], cancel=cancel, storage=storage
+            )
+            return {"status": "completed", "output_bytes": output_bytes, "render_seconds": seconds, "error_code": None}
         if self.blender_binary is None or self.blender_version is None:
             raise blender.BlenderError("rendering was not enabled at worker startup")
         output_bytes, render_seconds = blender.render_frame(
@@ -225,7 +303,8 @@ class Worker:
             output_format=frame["output_format"],
             frame_number=frame["frame_number"],
             source_url=frame["source_url"],
-            output_url=frame["output_url"],
+            output_url=output_url or frame["output_url"],
+            cancel=cancel,
             # Lets the runtime download this job's scene once instead of once
             # per frame. Passed from the claim rather than tracked here, so a
             # frame reclaimed from another node still identifies its own job.
@@ -239,10 +318,11 @@ class Worker:
             "error_code": None,
         }
 
-    def report(self, client: httpx.Client, job_id: str, result: dict) -> None:
+    def report(self, client: httpx.Client, job_id: str, result: dict) -> bool:
+        """Send a result. True once the orchestrator has accepted it."""
         token = self.enrolment.token()
         if not token:
-            return
+            return False
         response = client.post(
             f"{self.base_url}/providers/work/{job_id}/result",
             params={"node_id": self.node_id},
@@ -253,20 +333,22 @@ class Worker:
         )
         if response.status_code == 401:
             self.enrolment.reject(token)
-            return
+            return False
         if response.status_code == 409:
             # The lease lapsed while this machine was still working, and the job
             # has gone to somebody else. Nothing to do but say so: retrying
             # cannot reclaim it, and the customer is already being served
             # elsewhere.
             print(f"[worker] job {job_id} was reassigned before this result arrived")
-            return
+            return False
         response.raise_for_status()
+        return True
 
-    def report_render(self, client: httpx.Client, frame_id: str, result: dict) -> None:
+    def report_render(self, client: httpx.Client, frame_id: str, result: dict) -> bool:
+        """Send a frame's result. True once the orchestrator has accepted it."""
         token = self.enrolment.token()
         if not token:
-            return
+            return False
         response = client.post(
             f"{self.base_url}/providers/render/frames/{frame_id}/result",
             params={"node_id": self.node_id},
@@ -277,7 +359,7 @@ class Worker:
         )
         if response.status_code == 401:
             self.enrolment.reject(token)
-            return
+            return False
         if response.status_code == 409:
             # As with inference, lease loss transfers ownership. The uploaded
             # bytes do not make this frame ours again, and retrying this POST
@@ -285,8 +367,9 @@ class Worker:
             print(
                 f"[worker] frame {frame_id} was reassigned before this result arrived"
             )
-            return
+            return False
         response.raise_for_status()
+        return True
 
 
 def run(
@@ -297,6 +380,7 @@ def run(
     base_url: str | None = None,
     *,
     enrolment: Enrolment | None = None,
+    worker: Worker | None = None,
 ) -> None:
     """Thread entry point. Returns only when `stop` is set.
 
@@ -308,7 +392,9 @@ def run(
     cleanup that only runs on the tidy path is not the same promise.
     """
     try:
-        _run_loop(state, supervisor, accepting, stop, base_url, enrolment=enrolment)
+        _run_loop(
+            state, supervisor, accepting, stop, base_url, enrolment=enrolment, worker=worker
+        )
     finally:
         blender.forget_source_cache()
 
@@ -321,6 +407,7 @@ def _run_loop(
     base_url: str | None = None,
     *,
     enrolment: Enrolment | None = None,
+    worker: Worker | None = None,
 ) -> None:
     """The loop itself.
 
@@ -328,7 +415,7 @@ def _run_loop(
     dropped, or whose orchestrator was restarted, must resume on their own --
     requiring them to notice and relaunch the app is the same as losing them.
     """
-    worker = Worker(state, supervisor, base_url, enrolment)
+    worker = worker or Worker(state, supervisor, base_url, enrolment)
     backoff = MIN_BACKOFF_S
     poll_interval = worker.poll_interval
 
@@ -345,9 +432,18 @@ def _run_loop(
 
             job = None
             frame = None
+            # Measured before asking, so a slow reply can only make this machine
+            # think it has less time than it does.
+            asked_at = time.monotonic()
             try:
+                session = worker.claim_session(client)
+                if session:
+                    _host_session(worker, state, session, asked_at, stop)
+                    continue
+                asked_at = time.monotonic()
                 job = worker.claim(client)
                 if not job:
+                    asked_at = time.monotonic()
                     # A successful claim is already ownership. Polling the
                     # second endpoint after receiving a job would prefetch a
                     # frame and violate the one-GPU-unit invariant before any
@@ -382,72 +478,102 @@ def _run_loop(
 
             previous = (state.status, state.detail)
             if job:
-                job_id = job.get("job_id")
-                state.set(Status.BUSY, f"serving {job.get('model')}")
-                try:
-                    result = worker.run(job)
-                except (httpx.HTTPError, ValueError, OSError, KeyError) as exc:
-                    print(
-                        f"[worker] job {job_id} failed: {exc.__class__.__name__}: {exc}"
-                    )
-                    result = {
-                        "status": "failed",
-                        "error_code": exc.__class__.__name__,
-                    }
-
-                try:
-                    worker.report(client, job_id, result)
-                except (httpx.HTTPError, OSError) as exc:
-                    # The work was done and the answer is lost. The job's lease
-                    # will lapse and another provider will repeat it, which is
-                    # the correct outcome for the customer and a wasted
-                    # GPU-minute for this one. Logged loudly because it is
-                    # exactly the event that would otherwise look like the
-                    # request simply never happened.
-                    print(
-                        f"[worker] job {job_id} ran but the result could not be "
-                        f"delivered: {exc.__class__.__name__}: {exc}"
-                    )
+                _serve_inference(worker, client, state, job, asked_at)
             else:
-                frame_id = frame.get("frame_id")
-                frame_number = frame.get("frame_number")
-                state.set(Status.BUSY, f"rendering frame {frame_number}")
-                render_started = time.monotonic()
-                try:
-                    result = worker.run_render(frame)
-                except (
-                    blender.BlenderError,
-                    httpx.HTTPError,
-                    ValueError,
-                    OSError,
-                    KeyError,
-                ) as exc:
-                    print(
-                        f"[worker] frame {frame_id} failed: "
-                        f"{exc.__class__.__name__}: {exc}"
-                    )
-                    result = {
-                        "status": "failed",
-                        "output_bytes": 0,
-                        # Failed time is still evidence about work attempted on
-                        # this node, never a bill. Metering remains hand-built.
-                        "render_seconds": max(0.0, time.monotonic() - render_started),
-                        "error_code": exc.__class__.__name__,
-                    }
-
-                try:
-                    worker.report_render(client, frame_id, result)
-                except (httpx.HTTPError, OSError) as exc:
-                    # The artifact may already be in storage, but the frame is
-                    # not complete until the orchestrator accepts this result.
-                    # Lease expiry and reassignment are therefore still the
-                    # customer-correct recovery path.
-                    print(
-                        f"[worker] frame {frame_id} ran but the result could not "
-                        f"be delivered: {exc.__class__.__name__}: {exc}"
-                    )
+                _serve_render(worker, client, state, frame, asked_at)
 
             # Return to whatever the supervisor last decided, rather than
             # asserting IDLE -- Ollama may have died while this job ran, and
             # overwriting an ERROR here would hide it until the next poll.
             state.set(*previous)
+
+
+def _host_session(
+    worker: Worker, state: ProviderState, session: dict, asked_at: float, stop: threading.Event
+) -> None:
+    previous = (state.status, state.detail)
+    state.set(Status.BUSY, f"hosting {session['title_id']}")
+    print(f"[worker] hosting {session['session_id']} ({session['title_id']})")
+    try:
+        reason = worker.sessions.run(session, asked_at, stop)
+        print(f"[worker] {session['session_id']} is over: {reason}")
+    finally:
+        state.set(*previous)
+
+
+def _serve_inference(
+    worker: Worker, client: httpx.Client, state: ProviderState, job: dict, asked_at: float
+) -> None:
+    job_id = job.get("job_id")
+    state.set(Status.BUSY, f"serving {job.get('model')}")
+    with worker.holding("inference", job_id, job, asked_at):
+        try:
+            result = worker.run(job)
+        except (httpx.HTTPError, ValueError, OSError, KeyError) as exc:
+            print(f"[worker] job {job_id} failed: {exc.__class__.__name__}: {exc}")
+            result = {"status": "failed", "error_code": exc.__class__.__name__}
+
+        usage = None
+        if result["status"] == "completed":
+            usage = meter.Usage(
+                "inference", job_id, result["prompt_tokens"], result["completion_tokens"],
+                result["total_duration_ms"] or 0,
+            )
+            meter.save(usage)
+        try:
+            if worker.report(client, job_id, result) and usage:
+                meter.confirm(usage)
+        except (httpx.HTTPError, OSError) as exc:
+            # The work was done and the answer is lost. The job's lease will
+            # lapse and another provider will repeat it, which is the correct
+            # outcome for the customer and a wasted GPU-minute for this one.
+            # Logged loudly because it is exactly the event that would otherwise
+            # look like the request simply never happened. The usage record
+            # stays unconfirmed, as evidence.
+            print(
+                f"[worker] job {job_id} ran but the result could not be "
+                f"delivered: {exc.__class__.__name__}: {exc}"
+            )
+
+
+def _serve_render(
+    worker: Worker, client: httpx.Client, state: ProviderState, frame: dict, asked_at: float
+) -> None:
+    frame_id, frame_number = frame.get("frame_id"), frame.get("frame_number")
+    state.set(Status.BUSY, "converting a video" if frame.get("engine") == "ffmpeg" else f"rendering frame {frame_number}")
+    upload = {"output_url": frame.get("output_url")}
+    started = time.monotonic()
+    with worker.holding("render", frame_id, frame, asked_at, on_renewed=upload.update) as lost:
+        try:
+            result = worker.run_render(frame, output_url=lambda: upload["output_url"], cancel=lost)
+        except (blender.BlenderError, media.MediaError, httpx.HTTPError, ValueError, OSError, KeyError) as exc:
+            print(f"[worker] frame {frame_id} failed: {exc.__class__.__name__}: {exc}")
+            result = {
+                "status": "failed",
+                "output_bytes": 0,
+                # Failed time is still evidence about work attempted on this
+                # node, never a bill.
+                "render_seconds": max(0.0, time.monotonic() - started),
+                "error_code": exc.__class__.__name__,
+            }
+        if lost.is_set():
+            print(f"[worker] frame {frame_id} was taken back; nothing to report")
+            return
+
+        # A frame that failed and is claimed again is new work with new time,
+        # so only a finished one is recorded under its id.
+        usage = None
+        if result["status"] == "completed":
+            usage = meter.Usage("render", frame_id, gpu_ms=round(result["render_seconds"] * 1000))
+            meter.save(usage)
+        try:
+            if worker.report_render(client, frame_id, result) and usage:
+                meter.confirm(usage)
+        except (httpx.HTTPError, OSError) as exc:
+            # The artifact may already be in storage, but the frame is not
+            # complete until the orchestrator accepts this result. Lease expiry
+            # and reassignment are therefore still the customer-correct path.
+            print(
+                f"[worker] frame {frame_id} ran but the result could not "
+                f"be delivered: {exc.__class__.__name__}: {exc}"
+            )
