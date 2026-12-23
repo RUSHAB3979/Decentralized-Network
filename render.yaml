@@ -115,7 +115,20 @@ services:
         value: "3"
 
       # Kept under Render's free-tier request ceiling. The customer gets a 504
-      # after this and the job stays queued, so a slow provider costs a retry
-      # rather than a lost request.
+      # after this, and the request is cancelled and not charged.
       - key: DISPATCH_WAIT_SEC
         value: "100"
+
+      # Live sessions. Refused until both TURN values are set in the dashboard.
+      # "relay" hides players and providers from each other.
+      - key: SESSION_ICE_POLICY
+        value: "relay"
+      - key: TURN_URLS
+        sync: false
+      - key: TURN_STATIC_SECRET
+        sync: false
+
+      # Test credits. Turn on only after giving pilot accounts credit: a
+      # customer without any is refused with HTTP 402.
+      - key: BILLING_ENFORCED
+        value: "false"
