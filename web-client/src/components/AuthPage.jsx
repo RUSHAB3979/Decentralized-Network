@@ -1,16 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, ArrowRight, Check, Eye, EyeOff, LockKeyhole, Mail, User, Zap } from 'lucide-react';
-import GithubMark from './icons/GithubMark';
+import { ArrowLeft, ArrowRight, Eye, EyeOff, LockKeyhole, Mail, User } from 'lucide-react';
 import Logo from './Logo';
-import GlowCursor from './fx/GlowCursor';
+import LiquidRibbon from './fx/LiquidRibbon';
+import OrbitScene from './fx/OrbitScene';
 import { useSession } from '../hooks/useSession';
-import Starfield from './fx/Starfield';
-import FilmGrain from './fx/FilmGrain';
-const benefits = [
-    'One identity for render jobs, model APIs, and workstations',
-    'Hard spending limits and auditable usage records',
-    'Verified providers and isolated workload environments',
-];
 const baseUrl = import.meta.env.BASE_URL;
 const AuthPage = ({ initialMode }) => {
     const [mode, setMode] = useState(initialMode);
@@ -61,121 +54,58 @@ const AuthPage = ({ initialMode }) => {
             setBusy(false);
         }
     };
-    return (<div className="relative min-h-[100svh] overflow-hidden bg-[#03040c] text-slate-100">
-      <GlowCursor />
-      <FilmGrain />
-      <div className="pointer-events-none absolute inset-0 bg-grid-blueprint opacity-60"/>
-      <Starfield className="pointer-events-none absolute inset-0 h-full w-full opacity-55" density={0.00012}/>
-      <div className="pointer-events-none absolute -left-44 top-1/4 h-[34rem] w-[34rem] rounded-full bg-violet-500/[0.12] blur-[130px]"/>
-      <div className="pointer-events-none absolute -right-40 bottom-0 h-[36rem] w-[36rem] rounded-full bg-cyan-400/[0.1] blur-[140px]"/>
-      <div className="pointer-events-none absolute left-[42%] top-[-28%] h-[90%] w-[42%] rotate-[22deg] rounded-[50%] opacity-30 blur-3xl" style={{ background: 'linear-gradient(135deg, transparent 8%, rgba(129,140,248,.2), rgba(103,232,249,.1) 53%, transparent 76%)' }}/>
+    return (<div className="grid min-h-[100svh] grid-rows-[auto_1fr] bg-ink-950 text-slate-100 lg:grid-rows-1 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
+      <section className="relative overflow-clip bg-cobalt-500 px-5 py-5 text-white sm:px-10 lg:flex lg:flex-col lg:py-8">
+        <LiquidRibbon className="hidden lg:block" flow={[.86, .5]} flowSmall={[.86, .5]}/>
+        <header className="relative flex items-center justify-between">
+          <a href={baseUrl} className="flex items-center gap-3 text-lg font-bold tracking-tight"><Logo className="h-9 w-9"/> GPUOrbit</a>
+          <a href={baseUrl} className="flex min-h-11 items-center gap-2 text-[15px] font-medium underline-offset-4 hover:underline lg:hidden"><ArrowLeft className="h-4 w-4"/> Home</a>
+        </header>
+        <div className="relative hidden flex-1 flex-col justify-center lg:flex">
+          <p className="display max-w-[12ch] text-[clamp(2.2rem,3.6vw,3.4rem)]">Borrow a GPU from someone’s desk</p>
+          <OrbitScene className="mt-4 h-auto w-[min(100%,640px)]"/>
+        </div>
+      </section>
 
-      <header className="relative z-20 mx-auto flex h-[82px] max-w-7xl items-center justify-between px-6 sm:px-10">
-        <a href={baseUrl} className="flex items-center gap-3" data-mag>
-          <Logo className="h-8 w-8"/>
-          <span className="flex flex-col leading-none">
-            <span className="text-[15px] font-semibold tracking-tight">GPUOrbit</span>
-            <span className="mt-1 font-mono text-[9px] uppercase tracking-[0.32em] text-slate-500">P2P Compute</span>
-          </span>
-        </a>
-        <a href={baseUrl} className="group flex items-center gap-2 text-[12px] font-medium uppercase tracking-[0.16em] text-slate-400 transition-colors hover:text-white" data-mag>
-          <ArrowLeft className="h-3.5 w-3.5 transition-transform group-hover:-translate-x-1"/>
-          Back to fabric
-        </a>
-      </header>
+      <main className="flex flex-col px-5 py-10 sm:px-10 lg:py-8">
+        <a href={baseUrl} className="hidden min-h-11 items-center gap-2 self-end text-[15px] font-medium text-slate-300 underline-offset-4 hover:text-white hover:underline lg:flex"><ArrowLeft className="h-4 w-4"/> Back to home</a>
+        <div className="mx-auto my-auto w-full max-w-[420px]">
+          <h1 className="display text-3xl text-white">{isSignup ? 'Create your account' : 'Welcome back'}</h1>
+          <p className="mt-3 text-base text-slate-300">{isSignup ? 'Use it to create API keys and send jobs.' : 'Sign in to your customer account.'}</p>
 
-      <main className="relative z-10 mx-auto grid min-h-[calc(100svh-82px)] max-w-7xl items-center gap-14 px-6 pb-16 pt-8 lg:grid-cols-[1.05fr_.95fr] lg:px-10 lg:pb-24">
-        <section className="hidden max-w-xl lg:block">
-          <p className="eyebrow"><span className="eyebrow-accent"/>Secure access node</p>
-          <h1 className="serif-display mt-8 text-[clamp(3.9rem,6vw,6.3rem)] leading-[0.94] text-slate-50">
-            Your portal to<br />the <em className="serif-italic text-iridescent">liquid</em> cloud.
-          </h1>
-          <p className="mt-7 max-w-lg text-[16px] leading-7 text-slate-400">
-            One identity for every GPU workflow. Enter the fabric and move from render jobs to model APIs without changing platforms.
-          </p>
-          <div className="mt-12 space-y-4">
-            {benefits.map((benefit) => (<div key={benefit} className="flex items-center gap-4 text-sm text-slate-300">
-                <span className="flex h-7 w-7 items-center justify-center rounded-full border border-cyan-300/20 bg-cyan-300/[0.06]">
-                  <Check className="h-3.5 w-3.5 text-cyan-300"/>
-                </span>
-                {benefit}
-              </div>))}
+          <div className="mt-8 grid grid-cols-2 rounded-full bg-ink-850 p-1" role="group" aria-label="Sign in or sign up">
+            {[['login', 'Sign in'], ['signup', 'Sign up']].map(([id, label]) => (<button key={id} type="button" aria-pressed={mode === id} onClick={() => switchMode(id)} className={'min-h-11 rounded-full text-[15px] font-semibold transition-colors ' + (mode === id ? 'bg-white text-ink-950' : 'text-slate-300 hover:text-white')}>{label}</button>))}
           </div>
-          <div className="mt-14 flex items-center gap-5 border-t border-white/[0.07] pt-7">
-            <div><p className="font-mono text-xl text-white">03</p><p className="mt-1 text-[9px] uppercase tracking-[0.25em] text-slate-600">Execution primitives</p></div>
-            <div className="h-8 w-px bg-white/[0.08]"/>
-            <div><p className="font-mono text-xl text-white">MVP</p><p className="mt-1 text-[9px] uppercase tracking-[0.25em] text-slate-600">Current stage</p></div>
-          </div>
-        </section>
 
-        <section className="mx-auto w-full max-w-[490px]">
-          <div className="relative overflow-hidden rounded-[28px] border border-white/[0.1] bg-[#090b16]/75 p-6 shadow-[0_32px_100px_rgba(0,0,0,.55)] backdrop-blur-2xl sm:p-9">
-            <div className="absolute inset-x-12 top-0 h-px bg-linear-to-r from-transparent via-cyan-300/70 to-transparent"/>
-            <div className="absolute right-0 top-0 h-32 w-32 rounded-full bg-indigo-400/[0.08] blur-3xl"/>
-            <div className="relative">
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  <p className="font-mono text-[10px] uppercase tracking-[0.3em] text-cyan-300/70">Identity gateway / 01</p>
-                  <h2 className="serif-display mt-3 text-4xl text-white">{isSignup ? 'Create your account' : 'Welcome back'}</h2>
-                  <p className="mt-2 text-sm text-slate-500">{isSignup ? 'Join the world’s open GPU fabric.' : 'Reconnect to your GPUOrbit account.'}</p>
-                </div>
-                <span className="mt-1 flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl border border-indigo-300/15 bg-indigo-300/[0.06]">
-                  <Zap className="h-5 w-5 text-indigo-300"/>
-                </span>
-              </div>
-
-              <div className="mt-7 grid grid-cols-2 rounded-full border border-white/[0.08] bg-black/20 p-1">
-                {['login', 'signup'].map((item) => (<button key={item} type="button" onClick={() => switchMode(item)} className={'rounded-full py-2.5 text-[11px] font-semibold uppercase tracking-[0.15em] transition-all ' + (mode === item ? 'bg-white/[0.09] text-white shadow-xs' : 'text-slate-500 hover:text-slate-300')}>
-                    {item === 'login' ? 'Sign in' : 'Sign up'}
-                  </button>))}
-              </div>
-
-              <div className="mt-6 grid grid-cols-2 gap-3">
-                <button type="button" disabled title="Not available yet — use email" className="auth-social cursor-not-allowed opacity-40" data-mag><GithubMark className="h-4 w-4"/>GitHub</button>
-                <button type="button" disabled title="Not available yet — use email" className="auth-social cursor-not-allowed opacity-40" data-mag><span className="text-base font-semibold text-iridescent">G</span>Google</button>
-              </div>
-              <div className="my-6 flex items-center gap-4">
-                <span className="h-px flex-1 bg-white/[0.07]"/>
-                <span className="font-mono text-[9px] uppercase tracking-[0.24em] text-slate-600">or continue with email</span>
-                <span className="h-px flex-1 bg-white/[0.07]"/>
-              </div>
-
-              <form onSubmit={submit} className="space-y-4">
-                {isSignup && (<label className="auth-field"><span>Display name</span><div><User className="h-4 w-4"/><input name="name" autoComplete="name" required placeholder="Your name"/></div></label>)}
-                <label className="auth-field"><span>Email address</span><div><Mail className="h-4 w-4"/><input name="email" type="email" autoComplete="email" required placeholder="you@example.com"/></div></label>
-                <label className="auth-field">
-                  <span>Password</span>
-                  <div>
-                    <LockKeyhole className="h-4 w-4"/>
-                    <input name="password" type={showPassword ? 'text' : 'password'} autoComplete={isSignup ? 'new-password' : 'current-password'} required minLength={isSignup ? 10 : 1} placeholder={isSignup ? 'At least 10 characters' : 'Enter your password'}/>
-                    <button type="button" onClick={() => setShowPassword((value) => !value)} aria-label={showPassword ? 'Hide password' : 'Show password'} className="text-slate-500 transition-colors hover:text-white">
-                      {showPassword ? <EyeOff className="h-4 w-4"/> : <Eye className="h-4 w-4"/>}
-                    </button>
-                  </div>
-                </label>
-                {isSignup && (<label className="flex items-start gap-3 pt-1 text-xs leading-5 text-slate-500">
-                    <input type="checkbox" required className="mt-1 accent-indigo-400"/>
-                    <span>I agree to the <a href="#terms" className="text-slate-300 hover:text-white">Terms</a> and <a href="#privacy" className="text-slate-300 hover:text-white">Privacy Policy</a>.</span>
-                  </label>)}
-                <button type="submit" disabled={busy} className="btn-liquid group mt-2 !flex w-full justify-center !py-3.5 disabled:cursor-not-allowed disabled:opacity-60" data-mag>
-                  {busy
-                    ? (isSignup ? 'Creating account…' : 'Signing in…')
-                    : (isSignup ? 'Create account' : 'Enter the fabric')}
-                  {!busy && <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1"/>}
+          <form onSubmit={submit} className="mt-7 space-y-5">
+            {isSignup && (<label className="auth-field"><span>Display name</span><div><User className="h-4 w-4"/><input name="name" autoComplete="name" required placeholder="Your name"/></div></label>)}
+            <label className="auth-field"><span>Email address</span><div><Mail className="h-4 w-4"/><input name="email" type="email" autoComplete="email" required placeholder="you@example.com"/></div></label>
+            <label className="auth-field">
+              <span>Password</span>
+              <div>
+                <LockKeyhole className="h-4 w-4"/>
+                <input name="password" type={showPassword ? 'text' : 'password'} autoComplete={isSignup ? 'new-password' : 'current-password'} required minLength={isSignup ? 10 : 1} placeholder={isSignup ? 'At least 10 characters' : 'Enter your password'}/>
+                <button type="button" onClick={() => setShowPassword((value) => !value)} aria-label={showPassword ? 'Hide password' : 'Show password'} className="-mr-3 grid h-11 w-11 place-items-center text-slate-300 hover:text-white">
+                  {showPassword ? <EyeOff className="h-5 w-5"/> : <Eye className="h-5 w-5"/>}
                 </button>
-                {error && (<p role="alert" className="rounded-xl border border-rose-400/25 bg-rose-500/[0.07] px-4 py-3 text-center text-xs text-rose-200">{error}</p>)}
-              </form>
+              </div>
+            </label>
+            {isSignup && (<label className="flex items-start gap-3 text-sm leading-6 text-slate-300">
+                <input type="checkbox" required className="mt-1 h-4 w-4 accent-coral-500"/>
+                <span>I agree to the <a href="#terms" className="text-white underline underline-offset-2">Terms</a> and <a href="#privacy" className="text-white underline underline-offset-2">Privacy Policy</a>.</span>
+              </label>)}
+            <button type="submit" disabled={busy} className="btn-coral w-full disabled:cursor-not-allowed disabled:opacity-60">
+              {busy
+                ? (isSignup ? 'Creating account…' : 'Signing in…')
+                : (isSignup ? 'Create account' : 'Sign in')}
+              {!busy && <ArrowRight className="h-4 w-4"/>}
+            </button>
+            {error && (<p role="alert" className="rounded-xl border border-rose-400/40 bg-rose-500/15 px-4 py-3 text-sm leading-6 text-rose-100">{error}</p>)}
+          </form>
 
-              <p className="mt-6 text-center text-xs text-slate-500">
-                {isSignup ? 'Already have an account?' : 'New to GPUOrbit?'}{' '}
-                <button type="button" onClick={() => switchMode(isSignup ? 'login' : 'signup')} className="font-medium text-indigo-300 transition-colors hover:text-cyan-200">
-                  {isSignup ? 'Sign in' : 'Create an account'}
-                </button>
-              </p>
-              {!isSignup && <p className="mt-2 text-center text-xs text-slate-400">Need a password reset? Contact your pilot administrator.</p>}
-            </div>
-          </div>
-        </section>
+          {!isSignup && <p className="mt-6 text-sm text-slate-400">Need a password reset? Contact your pilot administrator.</p>}
+          <p className="mt-6 border-t border-white/12 pt-6 text-[15px] text-slate-300">Sharing a GPU instead? <a href="#/provider" className="font-semibold text-white underline underline-offset-4">Go to the provider console</a></p>
+        </div>
       </main>
     </div>);
 };

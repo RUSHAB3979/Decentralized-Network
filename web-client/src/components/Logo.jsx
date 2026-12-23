@@ -1,12 +1,13 @@
 import React from 'react';
-/** GPUOrbit: linked compute core and orbiting provider nodes. */
+/** GPUOrbit: a compute core with two crossing orbits. The first orbit takes the
+ *  surrounding text colour, so the mark works on cobalt, ink and ice alike. */
 const Logo = ({ className = '' }) => (
   <svg viewBox="0 0 40 40" className={className} fill="none" aria-hidden="true">
-    <ellipse cx="20" cy="20" rx="17" ry="8.3" transform="rotate(-38 20 20)" stroke="#67e8f9" strokeWidth="1.8"/>
-    <ellipse cx="20" cy="20" rx="17" ry="8.3" transform="rotate(38 20 20)" stroke="#a78bfa" strokeWidth="1.3"/>
-    <rect x="15" y="15" width="10" height="10" rx="2" fill="#080e21" stroke="#67e8f9" strokeWidth="1.6"/>
-    <circle cx="6.5" cy="27.6" r="2.2" fill="#67e8f9"/>
-    <circle cx="31.9" cy="10.8" r="2.2" fill="#a78bfa"/>
+    <ellipse cx="20" cy="20" rx="17.5" ry="8" transform="rotate(-38 20 20)" stroke="currentColor" strokeWidth="2.2"/>
+    <ellipse cx="20" cy="20" rx="17.5" ry="8" transform="rotate(38 20 20)" stroke="#ff7552" strokeWidth="2.2"/>
+    <rect x="14.5" y="14.5" width="11" height="11" rx="2.6" fill="#0c1130" stroke="currentColor" strokeWidth="2"/>
+    <circle cx="6.3" cy="28" r="2.8" fill="currentColor"/>
+    <circle cx="33.7" cy="28" r="2.8" fill="#ff7552"/>
   </svg>
 );
 export default Logo;

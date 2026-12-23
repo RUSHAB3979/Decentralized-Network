@@ -40,28 +40,28 @@ const FLOW_TONES = {
   good: 'border-emerald-300/20 bg-emerald-300/[0.035] text-emerald-300',
   waiting: 'border-amber-300/20 bg-amber-300/[0.035] text-amber-300',
   error: 'border-red-300/20 bg-red-300/[0.035] text-red-300',
-  quiet: 'border-white/[0.08] bg-white/[0.02] text-slate-500',
+  quiet: 'border-white/12 bg-ink-900 text-slate-400',
 };
 
 const FlowStep = ({ icon: Icon, eyebrow, title, detail, tone }) => (
   <div className={`min-w-0 flex-1 rounded-xl border p-4 ${FLOW_TONES[tone]}`}>
     <div className="flex items-center gap-2">
       <Icon className="h-4 w-4 shrink-0" />
-      <p className="font-mono text-[8px] uppercase tracking-[0.18em] opacity-70">{eyebrow}</p>
+      <p className="text-[13px] font-medium opacity-70">{eyebrow}</p>
     </div>
     <p className="mt-3 truncate text-sm font-medium text-slate-200">{title}</p>
-    <p className="mt-1 text-[10px] leading-5 text-slate-600">{detail}</p>
+    <p className="mt-1 text-[13px] leading-5 text-slate-400">{detail}</p>
   </div>
 );
 
 const Metric = ({ icon: Icon, label, value, detail, accent = 'text-cyan-300' }) => (
-  <div className="rounded-xl border border-white/[0.06] bg-[#090b11] p-4">
+  <div className="rounded-xl border border-white/12 bg-ink-950 p-4">
     <div className="flex items-center gap-2">
       <Icon className={`h-3.5 w-3.5 ${accent}`} />
-      <p className="font-mono text-[8px] uppercase tracking-[0.16em] text-slate-700">{label}</p>
+      <p className="text-[13px] font-medium text-slate-400">{label}</p>
     </div>
     <p className="mt-3 font-mono text-sm text-slate-200">{value}</p>
-    <p className="mt-1 text-[9px] text-slate-700">{detail}</p>
+    <p className="mt-1 text-[13px] text-slate-400">{detail}</p>
   </div>
 );
 
@@ -94,17 +94,17 @@ export default function AgentHeartbeatPanel({ registry, onOpenNodes }) {
         <div>
           <div className="flex items-center gap-2 text-cyan-300">
             <Radio className={`h-4 w-4 ${online ? 'animate-pulse' : ''}`} />
-            <p className="font-mono text-[9px] uppercase tracking-[0.2em]">Live provider network</p>
+            <p className="text-[13px] font-medium">Live provider network</p>
           </div>
           <h2 className="mt-3 text-lg font-medium text-slate-100">Agent heartbeat and telemetry</h2>
-          <p className="mt-1 max-w-2xl text-[11px] leading-5 text-slate-600">
+          <p className="mt-1 max-w-2xl text-sm leading-5 text-slate-400">
             This is the real path used by Shubh's provider-agent work. The browser refreshes the registry every {NODE_POLL_MS / 1000} seconds; it does not invent values when hardware is missing.
           </p>
         </div>
         <button
           type="button"
           onClick={onOpenNodes}
-          className="shrink-0 rounded-lg border border-cyan-300/15 bg-cyan-300/[0.04] px-4 py-2.5 text-[10px] font-medium text-cyan-200 transition hover:bg-cyan-300/[0.08]"
+          className="shrink-0 rounded-lg border border-cyan-300/15 bg-cyan-300/[0.04] px-4 py-2.5 text-[13px] font-medium text-cyan-200 transition hover:bg-cyan-300/[0.08]"
         >
           Open all node telemetry
         </button>
@@ -118,8 +118,8 @@ export default function AgentHeartbeatPanel({ registry, onOpenNodes }) {
           detail={agentDetail}
           tone={agentTone}
         />
-        <div className="flex items-center justify-center gap-2 py-1 text-slate-700 lg:px-1 lg:py-0">
-          <span className="font-mono text-[8px] uppercase tracking-[0.14em]">heartbeat</span>
+        <div className="flex items-center justify-center gap-2 py-1 text-slate-400 lg:px-1 lg:py-0">
+          <span className="text-[13px] font-medium">heartbeat</span>
           <ArrowRight className="h-3.5 w-3.5 rotate-90 lg:rotate-0" />
         </div>
         <FlowStep
@@ -129,8 +129,8 @@ export default function AgentHeartbeatPanel({ registry, onOpenNodes }) {
           detail={registryDetail}
           tone={registryFailed ? 'error' : registryReady ? 'good' : 'waiting'}
         />
-        <div className="flex items-center justify-center gap-2 py-1 text-slate-700 lg:px-1 lg:py-0">
-          <span className="font-mono text-[8px] uppercase tracking-[0.14em]">poll</span>
+        <div className="flex items-center justify-center gap-2 py-1 text-slate-400 lg:px-1 lg:py-0">
+          <span className="text-[13px] font-medium">poll</span>
           <ArrowRight className="h-3.5 w-3.5 rotate-90 lg:rotate-0" />
         </div>
         <FlowStep
@@ -174,7 +174,7 @@ export default function AgentHeartbeatPanel({ registry, onOpenNodes }) {
           label="Runtime"
           value={node ? (node.ollama_reachable ? 'Ollama online' : 'Ollama offline') : ABSENT}
           detail={node ? `${node.local_models?.length ?? 0} local models` : 'Waiting for an agent'}
-          accent={node?.ollama_reachable ? 'text-emerald-300' : 'text-slate-600'}
+          accent={node?.ollama_reachable ? 'text-emerald-300' : 'text-slate-400'}
         />
       </div>
     </section>

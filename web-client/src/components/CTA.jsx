@@ -1,39 +1,17 @@
 import React from 'react';
 import { ArrowRight } from 'lucide-react';
 import LiquidRibbon from './fx/LiquidRibbon';
-import Reveal from './fx/Reveal';
-const CTA = () => (<section id="cta" className="relative overflow-hidden">
-    <div className="hr-fade absolute inset-x-0 top-0 z-10"/>
-    <div className="absolute inset-0">
-      <LiquidRibbon className="h-full w-full opacity-70"/>
-      <div className="absolute inset-0 bg-linear-to-b from-[#03040c] via-transparent to-[#03040c]"/>
-    </div>
-
-    <Reveal className="relative mx-auto max-w-4xl px-6 py-44 text-center sm:px-10">
-      <p className="eyebrow"><span className="eyebrow-accent"/>GPUOrbit · MVP preview</p>
-      <h2 className="serif-display mt-8 text-[clamp(2.8rem,8vw,6rem)] leading-[0.98] text-slate-50">
-        See the product,
-        <br />
-        <em className="serif-italic text-iridescent">before the grid is live.</em>
-      </h2>
-      <p className="mx-auto mt-7 max-w-lg text-[16.5px] leading-[1.75] text-slate-300/85">
-        Explore the GPUOrbit frontend preview. Live GPU rentals, public provider onboarding, and payment collection are not enabled.
-      </p>
-      <div className="mt-12 flex flex-wrap items-center justify-center gap-4">
-        <a href={import.meta.env.BASE_URL + '#/app'} className="btn-liquid group" data-mag>
-          Open the console
-          <ArrowRight className="h-4 w-4 transition-transform group-hover:translate-x-1"/>
-        </a>
-        <a href="#/provider" className="btn-quiet" data-mag>
-          Provider console
-        </a>
-        <a href="#marketplace" className="btn-quiet" data-mag>
-          See capacity preview
-        </a>
+const CTA = () => (<section id="cta" className="relative overflow-clip bg-coral-500 text-ink-950">
+    <LiquidRibbon palette="coral" flow={[.8, .35]} flowSmall={[.75, .4]}/>
+    <div className="shell relative flex flex-col gap-8 py-[clamp(3.5rem,6vw,5.5rem)] lg:flex-row lg:items-end lg:justify-between">
+      <div>
+        <h2 className="display max-w-[18ch] text-[clamp(2rem,4.6vw,3.6rem)]">Look around before launch</h2>
+        <p className="mt-5 max-w-[46ch] text-lg leading-relaxed">You can explore the console now. Nothing is charged, and an operator approves each machine before it receives any work.</p>
       </div>
-      <p className="mt-8 font-mono text-[10px] uppercase tracking-[0.3em] text-slate-600">
-        Preview only · No upload · No payment
-      </p>
-    </Reveal>
+      <div className="flex shrink-0 flex-wrap gap-3">
+        <a href={import.meta.env.BASE_URL + '#/app'} className="btn bg-ink-950 text-white hover:bg-ink-800">Open the console <ArrowRight className="h-4 w-4"/></a>
+        <a href="#/provider" className="btn border-2 border-ink-950 hover:bg-ink-950/10">Provider console</a>
+      </div>
+    </div>
   </section>);
 export default CTA;
