@@ -79,6 +79,15 @@ export function createRenderJob(payload) {
   });
 }
 
+// A converted video is a render job with engine "ffmpeg", so everything after
+// this call (upload, progress, download, cancel) is shared.
+export function createMediaJob(payload) {
+  return renderRequest('/media/jobs', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export class RenderUploadError extends Error {
   constructor(message, code, options) {
     super(message, options);

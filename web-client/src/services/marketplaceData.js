@@ -19,21 +19,21 @@ export const WORKLOAD_PRODUCTS = [
   },
   {
     id: 'workstations',
-    eyebrow: 'Planned',
+    eyebrow: 'Pilot accounts',
     title: 'GPU workstations',
-    description: 'Reserve an ephemeral remote workstation for Blender, Unreal Engine, and creative applications.',
+    description: 'Stream an approved creative application from a remote GPU to this browser.',
     accent: 'amber',
     route: '/app/workstations',
     action: 'View workstations',
   },
   {
     id: 'gaming',
-    eyebrow: 'Permission gated',
+    eyebrow: 'Pilot accounts',
     title: 'Cloud gaming',
-    description: 'Low-latency interactive sessions for approved titles using the same verified GPU fabric.',
+    description: 'Play approved titles on a remote PC, with your own mouse and keyboard.',
     accent: 'emerald',
     route: '/app/gaming',
-    action: 'View gaming track',
+    action: 'Open cloud gaming',
   },
 ];
 

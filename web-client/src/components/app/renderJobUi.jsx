@@ -25,7 +25,28 @@ export const RenderStatusBadge = ({ status }) => (
   </span>
 );
 
+export const VIDEO_PRESETS = {
+  'mp4-1080p': 'MP4, up to 1080p',
+  'mp4-720p': 'MP4, up to 720p, smaller file',
+  'hevc-1080p': 'HEVC, up to 1080p, smallest file',
+};
+
+export const isVideo = (job) => job?.engine === 'ffmpeg';
+
+export function workloadText(job) {
+  return isVideo(job) ? `Video to ${VIDEO_PRESETS[job.preset] ?? job.preset}` : `Blender ${job.blender_version} · ${job.engine}`;
+}
+
+export function outputText(job) {
+  return isVideo(job) ? 'One MP4 file' : `${job.output_format?.toUpperCase()} · frames ${job.frame_start}–${job.frame_end}`;
+}
+
 export function frameProgressText(job) {
+  if (isVideo(job)) {
+    if (job.frames_completed) return 'Converted';
+    if (job.frames_failed) return isTerminalRenderStatus(job.status) ? 'Failed' : 'Failed, trying again';
+    return job.frames_running ? 'Converting now' : 'Waiting';
+  }
   const completed = job?.frames_completed ?? 0;
   const total = job?.frame_count ?? 0;
   const failed = job?.frames_failed ?? 0;
@@ -41,10 +62,11 @@ export function frameProgressText(job) {
 
 export function renderStatusMessage(job) {
   if (job?.status === 'awaiting_upload') return 'Waiting for the project file to finish uploading.';
-  if (job?.status === 'queued') return 'Waiting for an available renderer.';
+  if (job?.status === 'queued') return 'Waiting for a free machine.';
   if (job?.status === 'running') return frameProgressText(job);
-  if (job?.status === 'completed') return 'Every frame reached a completed state.';
-  if (job?.status === 'failed') return job.error_code ? `Render failed: ${job.error_code}` : 'The render could not be completed.';
+  if (job?.status === 'completed') return isVideo(job) ? 'The converted video is ready to download.' : 'Every frame reached a completed state.';
+  if (job?.status === 'failed') return job.error_code ? `Failed: ${job.error_code}` : 'The job could not be completed.';
+  if (job?.status === 'cancelled' && job.error_code === 'spending_limit_reached') return 'Stopped because it reached your spending limit.';
   if (job?.status === 'cancelled') return 'This job was cancelled. Frames already rendering may still finish.';
   return 'Render status is not available.';
 }

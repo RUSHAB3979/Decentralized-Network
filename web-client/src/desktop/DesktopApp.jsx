@@ -139,7 +139,7 @@ export default function DesktopApp() {
     );
   }
 
-  const { host, gpu, ollama, node, rentable, orchestrator } = data;
+  const { host, gpu, ollama, node, rentable, orchestrator, sessions } = data;
   const [linkAccent, linkLabel] = LINK_TONE[orchestrator.status] ?? LINK_TONE.connecting;
   const linked = orchestrator.status === 'online';
   const needsEnrolment = ['unenrolled', 'credential_error'].includes(orchestrator.status);
@@ -256,6 +256,11 @@ export default function DesktopApp() {
         <div className="mt-4">
           <Row label="Reporting to" value={orchestrator.url || 'not configured'} mono />
           <Row label="Last exchange" value={orchestrator.detail || 'none yet'} mono />
+          <Row
+            label="Live sessions"
+            value={sessions?.encoder && sessions.titles.length ? `ready with ${sessions.titles.length} ${sessions.titles.length === 1 ? 'title' : 'titles'}` : 'not set up on this computer'}
+            mono
+          />
         </div>
       </section>
 

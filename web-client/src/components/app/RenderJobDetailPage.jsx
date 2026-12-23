@@ -20,6 +20,8 @@ import {
   formatBytes,
   formatRenderDate,
   frameProgressText,
+  outputText,
+  workloadText,
   RenderStatusBadge,
   renderStatusLabel,
   renderStatusMessage,
@@ -151,9 +153,9 @@ export default function RenderJobDetailPage({ jobId, onNavigate }) {
 
         <div className="mt-7 grid gap-px overflow-hidden rounded-xl border border-white/12 bg-white/[0.06] sm:grid-cols-2 lg:grid-cols-4">
           {[
-            ['Frame progress', frameProgressText(job)],
-            ['Configuration', `Blender ${job.blender_version} · ${job.engine}`],
-            ['Output', `${job.output_format?.toUpperCase()} · frames ${job.frame_start}–${job.frame_end}`],
+            ['Progress', frameProgressText(job)],
+            ['Configuration', workloadText(job)],
+            ['Output', outputText(job)],
             ['Submitted', formatRenderDate(job.created_at)],
           ].map(([label, value]) => <div key={label} className="bg-ink-950 p-5"><p className="text-[13px] font-medium text-slate-400">{label}</p><p className="mt-2 text-sm leading-5 text-slate-300">{value}</p></div>)}
         </div>
