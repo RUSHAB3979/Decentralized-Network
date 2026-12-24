@@ -308,6 +308,7 @@ class Worker:
             engine=frame["engine"],
             output_format=frame["output_format"],
             frame_number=frame["frame_number"],
+            device=blender.render_device(),
             source_url=frame["source_url"],
             output_url=output_url or frame["output_url"],
             cancel=cancel,

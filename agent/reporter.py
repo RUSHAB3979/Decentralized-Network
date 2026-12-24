@@ -88,6 +88,7 @@ def metrics_payload(telemetry: Telemetry) -> dict:
         # contain it is still an unwritten hand-built task -- so the decision
         # belongs to the machine's owner, not to its software's self-report.
         "blender_version": blender.installed_version(),
+        "render_device": blender.render_device(),
         # The same distinction as Blender: what could be hosted here, not
         # permission to. An operator sets provider_nodes.session_eligible.
         "session_profiles": telemetry.sessions.titles,

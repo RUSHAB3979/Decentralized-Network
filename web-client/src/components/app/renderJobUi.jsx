@@ -31,6 +31,13 @@ export const VIDEO_PRESETS = {
   'hevc-1080p': 'HEVC, up to 1080p, smallest file',
 };
 
+export const gpuText = (minVramMb) => (minVramMb ? `${Math.round(minVramMb / 1000)} GB or more` : 'Any machine');
+
+const FRAME_ERRORS = {
+  OutOfGpuMemory: 'Not enough graphics memory. Submit the job again with a larger GPU size.',
+};
+export const frameErrorText = (code) => FRAME_ERRORS[code] ?? code;
+
 export const isVideo = (job) => job?.engine === 'ffmpeg';
 
 export function workloadText(job) {
@@ -63,6 +70,9 @@ export function frameProgressText(job) {
 
 export function renderStatusMessage(job) {
   if (job?.status === 'awaiting_upload') return 'Waiting for the project file to finish uploading.';
+  if (job?.status === 'queued' && job.machines_online === 0) {
+    return `No machine online can take this job (Blender ${job.blender_version}, ${job.min_vram_mb ? gpuText(job.min_vram_mb) : 'any GPU size'}). It starts when one comes online. You can also cancel it and choose a smaller size.`;
+  }
   if (job?.status === 'queued') return 'Waiting for a free machine.';
   if (job?.status === 'running') return frameProgressText(job);
   if (job?.status === 'completed') return isVideo(job) ? 'The video is ready to download.' : 'Every frame reached a completed state.';

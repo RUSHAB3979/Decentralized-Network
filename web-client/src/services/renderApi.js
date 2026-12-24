@@ -88,6 +88,11 @@ export function createMediaJob(payload) {
   });
 }
 
+// How many machines could take a render right now, by graphics memory.
+export function countRenderMachines(blenderVersion) {
+  return renderRequest(`/render/machines?blender_version=${encodeURIComponent(blenderVersion)}`);
+}
+
 // An estimate, a hard maximum and a locked price. Works for one job, for a day.
 export function createQuote(payload) {
   return renderRequest('/quotes', { method: 'POST', body: JSON.stringify(payload) });

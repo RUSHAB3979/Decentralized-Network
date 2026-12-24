@@ -21,7 +21,9 @@ import {
 import {
   formatBytes,
   formatRenderDate,
+  frameErrorText,
   frameProgressText,
+  gpuText,
   isVideo,
   outputText,
   workloadText,
@@ -216,7 +218,7 @@ export default function RenderJobDetailPage({ jobId, onNavigate }) {
                         <span className="text-[13px] text-slate-400">Attempts: {frame.attempts}</span>
                         <span className="text-[13px] text-slate-400">Render time: {renderSeconds(frame.render_seconds)}</span>
                       </div>
-                      {frame.error_code && <p className="mt-2 font-mono text-[13px] text-red-200">{frame.error_code}</p>}
+                      {frame.error_code && <p className="mt-2 font-mono text-[13px] text-red-200">{frameErrorText(frame.error_code)}</p>}
                       {frame.completed_at && <p className="mt-2 text-[13px] text-slate-400">Completed {formatRenderDate(frame.completed_at)}</p>}
                     </div>
                     {artifact ? <a href={artifact.url} target="_blank" rel="noreferrer" download className="inline-flex items-center justify-center gap-2 rounded-lg border border-cyan-300/15 bg-cyan-300/[0.03] px-3 py-2.5 text-[13px] text-cyan-200 hover:bg-cyan-300/[0.06]"><Download className="h-3.5 w-3.5" /> Download · {formatBytes(artifact.bytes)}</a> : <span className="text-[13px] font-medium text-slate-500">No artifact yet</span>}
@@ -238,6 +240,7 @@ export default function RenderJobDetailPage({ jobId, onNavigate }) {
             <dl className="mt-4 space-y-3 text-sm">
               <div className="flex justify-between gap-4"><dt className="text-slate-400">Source size</dt><dd className="font-mono text-slate-300">{formatBytes(job.source_bytes)}</dd></div>
               <div className="flex justify-between gap-4"><dt className="text-slate-400">Spending limit</dt><dd className="font-mono text-slate-300">${Number(job.spending_limit_usd).toFixed(2)}</dd></div>
+              {!isVideo(job) && <div className="flex justify-between gap-4"><dt className="text-slate-400">GPU size</dt><dd className="text-right text-slate-300">{gpuText(job.min_vram_mb)}</dd></div>}
               <div className="flex justify-between gap-4"><dt className="text-slate-400">Uploaded</dt><dd className="text-right text-slate-300">{formatRenderDate(job.uploaded_at)}</dd></div>
             </dl>
           </section>

@@ -104,6 +104,8 @@ class Metrics(Strict):
     # correctly leaves those nodes unmatched rather than guessing a version for
     # them.
     blender_version: str | None = Field(default=None, max_length=32)
+    # What that Blender can render with. See matching.py.
+    render_device: Literal["OPTIX", "CUDA", "HIP", "ONEAPI", "METAL", "CPU"] | None = None
 
     # Live sessions: which installed launch profiles this machine can run, and
     # the video encoder it proved works. Reports, not permissions: an operator
@@ -639,6 +641,10 @@ class RenderJobCreateRequest(Strict):
     # Locks the price and caps the limit at the quote's maximum. See quotes.py.
     quote_id: str | None = Field(default=None, min_length=4, max_length=80)
 
+    # Only machines with at least this much usable graphics memory get the job.
+    # Zero means any machine, including one with no graphics card.
+    min_vram_mb: int = Field(default=0, ge=0, le=1_000_000)
+
     @field_validator("frame_end")
     @classmethod
     def _range_is_sane(cls, value: int, info):
@@ -723,6 +729,10 @@ class RenderJobView(BaseModel):
     frames_completed: int
     frames_failed: int
     frames_running: int
+    min_vram_mb: int = 0
+    # Online machines that could take this job. Only on the detail view of a
+    # render that still has work; None otherwise.
+    machines_online: int | None = None
     spending_limit_usd: float | None = None
     source_bytes: int | None = None
     error_code: str | None = None

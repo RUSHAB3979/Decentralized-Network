@@ -52,6 +52,19 @@ A **video from frames** (`POST /v1/render/jobs/{id}/video`) is a second, separat
 | FFmpeg drops a damaged frame and still reports success | The agent counts the pictures in the result | `test_a_damaged_frame_fails_the_video_instead_of_vanishing` |
 | Players guess the colours wrong | The file states how its colours are stored | `test_the_colours_survive` |
 
+## GPU matching for renders
+
+A render asks for a minimum amount of graphics memory (`min_vram_mb`, 0 for any machine). `orchestrator/matching.py` decides which machines are big enough.
+
+| How it could go wrong quietly | What prevents it | Test |
+|---|---|---|
+| Blender uses the processor although the PC has a GPU, and reports success | The agent asks Blender which devices it can use and names one on every Cycles render. If it is missing, Blender stops with an error | `test_real_blender_fails_loudly_without_the_promised_gpu` |
+| A big card with a broken driver gets big jobs | Size counts only when Blender lists the card | `test_the_offer_and_the_count_agree` |
+| A "24 GB" card is left out because it reports 24564 MB | Sizes are in thousands, not 1024s | the same test |
+| A job no machine can take looks like a slow one | The job page says that no machine fits | `test_only_machines_that_could_really_take_it_are_counted` |
+
+Limits: memory size is known only for NVIDIA cards, so other cards get only "any machine" jobs. A machine reports its own size, and nothing proves it. A frame that runs out of memory fails and is not moved to a bigger machine.
+
 ## What this does not do
 
 - **It is not a sandbox.** A Windows Job Object stops leftovers, not attacks. [The accepted design](../security/render-sandbox-design.md) needs a full virtual machine with its own GPU, on certified hardware. Until then the per-account and per-machine approval gates stay.

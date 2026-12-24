@@ -28,6 +28,7 @@ from orchestrator import inference
 from orchestrator import leases
 from orchestrator import ledger
 from orchestrator import limits
+from orchestrator import matching
 from orchestrator import quotes
 from orchestrator import reliability
 from orchestrator import sessions
@@ -179,7 +180,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="orchestrator", version=VERSION, lifespan=lifespan)
-for _feature in (sessions, leases, billing, quotes):
+for _feature in (sessions, leases, billing, quotes, matching):
     app.include_router(_feature.router)
 
 # The browser UI runs on a separate development origin. Keep the default list
@@ -387,6 +388,7 @@ def heartbeat(
                         ollama_version      = %s,
                         local_models        = %s,
                         blender_version     = %s,
+                        render_device       = %s,
                         session_profiles    = %s,
                         session_encoder     = %s,
                         last_heartbeat_at   = %s
@@ -403,6 +405,7 @@ def heartbeat(
                         m.ollama_version,
                         m.local_models,
                         m.blender_version,
+                        m.render_device,
                         m.session_profiles,
                         m.session_encoder,
                         received,
@@ -2287,6 +2290,7 @@ def _render_job_view(job_row: dict, counts: dict, frames: list | None = None) ->
         output_format=job_row["output_format"],
         preset=job_row["preset"],
         frames_job_id=job_row["frames_job_id"],
+        min_vram_mb=job_row["min_vram_mb"],
         frame_count=counts["total"] or (job_row["frame_end"] - job_row["frame_start"] + 1),
         frames_completed=counts["completed"],
         frames_failed=counts["failed"],
@@ -2317,7 +2321,7 @@ def _load_render_job(cur, job_id: str, user_id: str) -> dict:
         SELECT job_id, user_id, status, blender_version, engine,
                frame_start, frame_end, output_format, source_object_key,
                source_bytes, declared_source_bytes, spending_limit_usd, error_code,
-               created_at, uploaded_at, cancelled_at, preset, frames_job_id
+               created_at, uploaded_at, cancelled_at, preset, frames_job_id, min_vram_mb
         FROM render_jobs
         WHERE job_id = %s AND user_id = %s
         """,
@@ -2489,9 +2493,9 @@ def _create_job(
                         job_id, user_id, status, blender_version, engine,
                         frame_start, frame_end, output_format,
                         source_object_key, declared_source_bytes,
-                        spending_limit_usd, created_at, preset, quote_id
+                        spending_limit_usd, created_at, preset, quote_id, min_vram_mb
                     ) VALUES (
-                        %s, %s, 'awaiting_upload', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                        %s, %s, 'awaiting_upload', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                     )
                     """,
                     (
@@ -2508,6 +2512,7 @@ def _create_job(
                         now,
                         preset,
                         req.quote_id,
+                        req.min_vram_mb,
                     ),
                 )
             conn.commit()
@@ -2766,7 +2771,7 @@ def list_render_jobs(authorization: str | None = Header(default=None)):
                     SELECT j.job_id, j.status, j.blender_version, j.engine,
                            j.frame_start, j.frame_end, j.output_format,
                            j.source_bytes, j.spending_limit_usd, j.error_code,
-                           j.created_at, j.uploaded_at, j.preset, j.frames_job_id,
+                           j.created_at, j.uploaded_at, j.preset, j.frames_job_id, j.min_vram_mb,
                            COUNT(f.frame_id) AS total,
                            COUNT(f.frame_id) FILTER (WHERE {_FRAME_STATUS_SQL} = 'completed') AS completed,
                            COUNT(f.frame_id) FILTER (WHERE {_FRAME_STATUS_SQL} = 'failed') AS failed,
@@ -2836,6 +2841,11 @@ def get_render_job(job_id: str, authorization: str | None = Header(default=None)
                 )
                 frame_rows = cur.fetchall()
                 counts = _frame_counts(cur, job_id, now)
+                machines = None
+                if job["engine"] != "ffmpeg" and _derive_job_status(job, counts) in ("queued", "running"):
+                    # So that a job nobody can take does not look like a slow one.
+                    found = matching.online(cur, job["blender_version"], now)
+                    machines = sum(vram >= job["min_vram_mb"] for vram in found)
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
         raise _unavailable(exc) from exc
 
@@ -2852,7 +2862,9 @@ def get_render_job(job_id: str, authorization: str | None = Header(default=None)
         )
         for row in frame_rows
     ]
-    return _render_job_view(job, counts, frames=frames)
+    view = _render_job_view(job, counts, frames=frames)
+    view.machines_online = machines
+    return view
 
 
 @app.get("/v1/render/jobs/{job_id}/artifacts", response_model=RenderArtifactList)
@@ -3023,6 +3035,7 @@ def claim_render_frame(
                               ELSE split_part(j.blender_version, '.', 1)
                               || '.' || split_part(j.blender_version, '.', 2)
                               = %(blender_series)s::text END
+                          AND j.min_vram_mb <= %(vram)s
                           AND f.attempts < %(max_attempts)s
                           AND (
                                 f.status = 'queued'
@@ -3041,6 +3054,7 @@ def claim_render_frame(
                         "lease_until": lease_until,
                         "blender_series": _version_series(node_blender) if node_blender else None,
                         "media": media,
+                        "vram": matching.usable_vram_mb(node),
                         "max_attempts": max_frame_attempts(),
                     },
                 )

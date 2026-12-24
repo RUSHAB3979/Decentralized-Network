@@ -784,3 +784,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS render_jobs_quote_idx ON render_jobs (quote_id
 -- 'join-<fps>' preset, and reads the frames of this job instead of an upload.
 ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS frames_job_id TEXT REFERENCES render_jobs(job_id) ON DELETE CASCADE;
 CREATE INDEX IF NOT EXISTS render_jobs_frames_job_idx ON render_jobs (frames_job_id) WHERE frames_job_id IS NOT NULL;
+
+-- ---------------------------------------------------------------------------
+-- GPU MATCHING. See orchestrator/matching.py. render_device is what Blender on
+-- that machine can really render with ('OPTIX', 'CPU', ...). NULL, from an
+-- agent that predates it, counts as no GPU.
+-- ---------------------------------------------------------------------------
+ALTER TABLE provider_nodes ADD COLUMN IF NOT EXISTS render_device TEXT;
+ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS min_vram_mb INTEGER NOT NULL DEFAULT 0 CHECK (min_vram_mb >= 0);

@@ -273,7 +273,7 @@ def authenticate_node(
         """
         SELECT node_token_hash, accepts_work, inference_eligible,
                render_eligible, blender_version, ollama_reachable, last_heartbeat_at, local_models,
-               session_eligible, session_profiles, vram_total_mb
+               session_eligible, session_profiles, vram_total_mb, render_device
         FROM provider_nodes WHERE node_id = %s FOR UPDATE
         """,
         (node_id,),

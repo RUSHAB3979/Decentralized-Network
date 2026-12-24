@@ -7,6 +7,9 @@ cleanup testable on the same machines where the real renderer is absent.
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -274,3 +277,106 @@ def test_without_a_job_id_nothing_is_cached(monkeypatch):
 
     assert len(downloads) == 2
     assert blender._source_path is None
+
+
+# ------------------------------------------------------------------ choosing the device
+
+
+def _command_for(monkeypatch, **options):
+    seen = []
+
+    def popen(args, **kwargs):
+        seen.extend(args)
+        return _successful_popen(args, **kwargs)
+
+    monkeypatch.setattr(blender.subprocess, "Popen", popen)
+    with httpx.Client(transport=httpx.MockTransport(_storage)) as storage:
+        blender.render_frame(
+            Path("blender"), installed_version="4.3.2", requested_version="4.3", output_format="png", frame_number=12,
+            source_url="https://s.invalid/a", output_url="https://s.invalid/b", storage=storage, **options,
+        )
+    return seen
+
+
+def test_cycles_is_always_told_which_device_to_use(monkeypatch):
+    assert _command_for(monkeypatch, engine="cycles", device="OPTIX")[-5:] == ["-f", "12", "--", "--cycles-device", "OPTIX"]
+    assert _command_for(monkeypatch, engine="cycles")[-2:] == ["--cycles-device", "CPU"]
+    assert "--cycles-device" not in _command_for(monkeypatch, engine="eevee", device="OPTIX")
+
+
+@pytest.mark.parametrize(("output", "expected"), [
+    ('noise\nGPU_PROVIDER_DEVICES=["CUDA", "OPTIX"]\n', "OPTIX"),
+    ("GPU_PROVIDER_DEVICES=[]\n", "CPU"),
+    ("Blender crashed\n", "CPU"),
+    ("GPU_PROVIDER_DEVICES=oops\n", "CPU"),
+])
+def test_a_gpu_counts_only_when_blender_lists_it(monkeypatch, output, expected):
+    monkeypatch.setattr(blender.winproc, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, output, ""))
+    assert blender.detect_device(Path("blender")) == expected
+
+
+@pytest.mark.parametrize(("line", "expected"), [
+    ("Blender 4.3.2", "4.3.2"), ("Blender 4.5.3 LTS", "4.5.3"), ("Blender 5.0.0 Beta", None), ("Blender 4.3.2 Alpha", None),
+])
+def test_the_version_line_of_lts_releases_is_understood(monkeypatch, line, expected):
+    monkeypatch.setattr(blender.winproc, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, line + "\n", ""))
+    assert blender.detect_version(Path("blender")) == expected
+
+
+def test_running_out_of_graphics_memory_has_its_own_name(tmp_path):
+    log = tmp_path / "log"
+    log.write_text("Fra:1 Mem:1M\nError: System is out of GPU memory\n")
+    assert blender._ran_out_of_gpu_memory(log)
+    log.write_text("Fra:1 Mem:900M (Peak 1G)\nError: Cannot read file\n")
+    assert not blender._ran_out_of_gpu_memory(log)
+
+
+# ------------------------------------------------------------------ the real Blender
+
+REAL = shutil.which("blender")
+
+
+@pytest.fixture(scope="module")
+def scene(tmp_path_factory):
+    """A small scene that was saved to use the GPU."""
+    path = tmp_path_factory.mktemp("scene") / "scene.blend"
+    script = (
+        "import bpy; s = bpy.context.scene; s.render.engine = 'CYCLES'; s.cycles.samples = 2; s.cycles.device = 'GPU'; "
+        f"s.render.resolution_x = 64; s.render.resolution_y = 36; bpy.ops.wm.save_as_mainfile(filepath={str(path)!r})"
+    )
+    subprocess.run([REAL, "-b", "--factory-startup", "--python-expr", script], check=True, capture_output=True, timeout=60)
+    return path.read_bytes()
+
+
+def _really_render(scene, device):
+    sent = []
+
+    def storage(request):
+        if request.method == "GET":
+            return httpx.Response(200, content=scene)
+        sent.append(request.read())
+        return httpx.Response(200)
+
+    version = blender.detect_version(Path(REAL))
+    with httpx.Client(transport=httpx.MockTransport(storage)) as client:
+        try:
+            blender.render_frame(
+                Path(REAL), installed_version=version, requested_version=version, engine="cycles", output_format="png",
+                frame_number=1, source_url="https://s.invalid/a", output_url="https://s.invalid/b", device=device, storage=client,
+            )
+        finally:
+            _really_render.sent = sent
+    return sent[0]
+
+
+@pytest.mark.skipif(not REAL, reason="Blender is not installed")
+def test_real_blender_renders_on_the_device_it_reported(scene):
+    assert _really_render(scene, blender.detect_device(Path(REAL))).startswith(b"\x89PNG")
+
+
+@pytest.mark.skipif(not REAL, reason="Blender is not installed")
+def test_real_blender_fails_loudly_without_the_promised_gpu(scene):
+    missing = "OPTIX" if sys.platform == "darwin" else "METAL"
+    with pytest.raises(blender.BlenderError):
+        _really_render(scene, missing)
+    assert _really_render.sent == []

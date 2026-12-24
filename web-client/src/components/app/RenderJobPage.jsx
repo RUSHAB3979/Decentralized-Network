@@ -23,6 +23,7 @@ import {
   reissueRenderUploadUrl,
   uploadRenderSource,
 } from '../../services/renderApi';
+import GpuSizePicker from './GpuSizePicker';
 import RenderQuote from './RenderQuote';
 import {
   formatBytes,
@@ -32,12 +33,6 @@ import {
   RenderStatusBadge,
   renderStatusMessage,
 } from './renderJobUi';
-
-const GPU_PROFILES = [
-  { id: 'balanced', label: 'Balanced', gpu: '12–16 GB VRAM' },
-  { id: 'performance', label: 'Performance', gpu: '20–24 GB VRAM' },
-  { id: 'maximum', label: 'Maximum', gpu: '40+ GB VRAM' },
-];
 
 const INITIAL_SUBMISSION = {
   phase: 'idle',
@@ -131,7 +126,7 @@ const RenderJobPage = ({ onNavigate }) => {
   const [file, setFile] = useState(null);
   const [engine, setEngine] = useState('cycles');
   const [version, setVersion] = useState('4.3');
-  const [gpuProfile, setGpuProfile] = useState('balanced');
+  const [minVram, setMinVram] = useState(8_000);
   const [region, setRegion] = useState('auto');
   const [frameStart, setFrameStart] = useState(1);
   const [frameEnd, setFrameEnd] = useState(120);
@@ -187,6 +182,7 @@ const RenderJobPage = ({ onNavigate }) => {
         output_format: output,
         source_bytes: file.size,
         spending_limit_usd: limit,
+        min_vram_mb: minVram,
         ...(quote ? { quote_id: quote.quote_id } : {}),
       };
       // The 202 response intentionally contains only upload coordination data.
@@ -354,7 +350,7 @@ const RenderJobPage = ({ onNavigate }) => {
               <label className="app-field mt-6"><span>Convert to</span><select value={preset} onChange={(event) => setPreset(event.target.value)}>{Object.entries(VIDEO_PRESETS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
             )}
             {kind === 'blender' && <><div className="mt-6 grid gap-5 sm:grid-cols-2">
-              <label className="app-field"><span>Blender version</span><select value={version} onChange={(event) => setVersion(event.target.value)}><option value="4.3">Blender 4.3 LTS</option><option value="4.2">Blender 4.2 LTS</option><option value="3.6">Blender 3.6 LTS</option></select></label>
+              <label className="app-field"><span>Blender version</span><select value={version} onChange={(event) => setVersion(event.target.value)}><option value="4.5">Blender 4.5 LTS</option><option value="4.3">Blender 4.3</option><option value="4.2">Blender 4.2 LTS</option><option value="3.6">Blender 3.6 LTS</option></select></label>
               <label className="app-field"><span>Render engine</span><select value={engine} onChange={(event) => setEngine(event.target.value)}><option value="cycles">Cycles</option><option value="eevee">Eevee</option></select></label>
               <label className="app-field"><span>Start frame</span><input type="number" min="1" step="1" value={frameStart} onChange={(event) => setFrameStart(event.target.value)} required /></label>
               <label className="app-field"><span>End frame</span><input type="number" min={frameStart || 1} step="1" value={frameEnd} onChange={(event) => setFrameEnd(event.target.value)} required /></label>
@@ -365,22 +361,11 @@ const RenderJobPage = ({ onNavigate }) => {
           </section>
 
           {kind === 'blender' && <section className="rounded-xl border border-white/12 bg-ink-900 p-5 sm:p-6">
-            <div className="flex items-start justify-between gap-3">
-              <div className="flex items-start gap-3">
-                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-amber-300/15 bg-amber-300/[0.04] text-amber-300"><Cpu className="h-4 w-4" /></span>
-                <div><h2 className="text-sm font-medium text-slate-100">GPU profile</h2><p className="mt-1 text-sm text-slate-400">A preference preview; the current API does not send it to the scheduler.</p></div>
-              </div>
-              <span className="text-[13px] font-medium text-amber-300">Preview</span>
+            <div className="flex items-start gap-3">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-amber-300/15 bg-amber-300/[0.04] text-amber-300"><Cpu className="h-4 w-4" /></span>
+              <div><h2 className="text-sm font-medium text-slate-100">GPU size</h2><p className="mt-1 text-sm text-slate-400">Only machines with this much graphics memory get your frames. A scene that does not fit fails.</p></div>
             </div>
-            <div className="mt-5 grid gap-3 md:grid-cols-3">
-              {GPU_PROFILES.map((profile) => (
-                <button key={profile.id} type="button" onClick={() => setGpuProfile(profile.id)} className={`rounded-xl border p-4 text-left transition-all ${gpuProfile === profile.id ? 'border-cyan-300/30 bg-cyan-300/[0.045]' : 'border-white/12 bg-black/10 hover:border-white/[0.13]'}`}>
-                  <div className="flex items-center justify-between gap-3"><p className="text-sm font-medium text-slate-200">{profile.label}</p>{gpuProfile === profile.id && <CheckCircle2 className="h-3.5 w-3.5 text-cyan-300" />}</div>
-                  <p className="mt-2 font-mono text-[13px] text-slate-400">{profile.gpu}</p>
-                  <p className="mt-4 text-[13px] font-medium text-slate-400">Preview preference</p>
-                </button>
-              ))}
-            </div>
+            <GpuSizePicker value={minVram} onChange={setMinVram} blenderVersion={version} disabled={creating} />
           </section>}
         </div>
 

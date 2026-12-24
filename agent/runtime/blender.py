@@ -13,6 +13,7 @@ isolation; the real sandbox is still a hand-built task under ADR 0002.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -53,8 +54,30 @@ DEFAULT_RENDER_TIMEOUT_S = 6 * 60 * 60.0
 RENDER_TIMEOUT_ENV = "BLENDER_RENDER_TIMEOUT_S"
 
 
+# Starting Blender and its GPU drivers for the first time can be slow.
+DEVICE_TIMEOUT_S = 90.0
+# Best first. OptiX and CUDA are both NVIDIA; OptiX uses the ray-tracing cores.
+GPU_DEVICES = ("OPTIX", "CUDA", "HIP", "ONEAPI", "METAL")
+_DEVICE_MARK = "GPU_PROVIDER_DEVICES="
+_LIST_DEVICES = f"""
+import bpy, json
+found, cycles = [], bpy.context.preferences.addons["cycles"].preferences
+for kind in {GPU_DEVICES!r}:
+    try:
+        if any(device.type == kind for device in cycles.get_devices_for_type(kind)):
+            found.append(kind)
+    except Exception:
+        pass
+print({_DEVICE_MARK!r} + json.dumps(found))
+"""
+
+
 class BlenderError(RuntimeError):
     """Blender is unavailable or could not produce the requested frame."""
+
+
+class OutOfGpuMemory(BlenderError):
+    """The scene does not fit on this machine's graphics card."""
 
 
 def _version_sort_key(path: Path) -> tuple[int, ...]:
@@ -120,7 +143,9 @@ def detect_version(binary: Path) -> str | None:
         if completed.returncode != 0:
             return None
         first_line = completed.stdout.splitlines()[0]
-        match = re.fullmatch(r"Blender\s+(\d+\.\d+\.\d+)", first_line.strip())
+        # LTS releases say so: "Blender 4.5.3 LTS". Alphas and betas do too, and
+        # are still refused, because they can draw a different picture.
+        match = re.fullmatch(r"Blender\s+(\d+\.\d+\.\d+)(?:\s+LTS)?", first_line.strip())
         return match.group(1) if match else None
     except (OSError, subprocess.SubprocessError, IndexError):
         # A guessed version is worse than no rendering capability: it can
@@ -131,6 +156,7 @@ def detect_version(binary: Path) -> str | None:
 
 _PROBE_LOCK = threading.Lock()
 _PROBE: tuple[Path | None, str | None] | None = None
+_DEVICE: str | None = None
 
 
 def installation(refresh: bool = False) -> tuple[Path | None, str | None]:
@@ -156,6 +182,39 @@ def installation(refresh: bool = False) -> tuple[Path | None, str | None]:
         return _PROBE
 
 
+def detect_device(binary: Path) -> str:
+    """What Blender itself says it can render with here. "CPU" if no GPU works.
+
+    Asking the graphics driver is not enough. With an old driver the card is
+    there and Blender cannot use it, and Blender then renders on the processor,
+    many times slower, and reports success.
+    """
+    try:
+        done = winproc.run(
+            [str(binary), "-b", "--factory-startup", "--python-expr", _LIST_DEVICES],
+            timeout=DEVICE_TIMEOUT_S, check=False,
+        )
+        line = next(line for line in done.stdout.splitlines() if line.startswith(_DEVICE_MARK))
+        found = json.loads(line.removeprefix(_DEVICE_MARK))
+    except (OSError, subprocess.SubprocessError, StopIteration, ValueError) as exc:
+        print(f"[blender] could not list render devices, using the processor: {type(exc).__name__}")
+        return "CPU"
+    return next((kind for kind in GPU_DEVICES if kind in found), "CPU")
+
+
+def render_device() -> str | None:
+    """The device every Cycles frame here is rendered with. Probed once."""
+    global _DEVICE
+    binary, version = installation()
+    if binary is None or version is None:
+        return None
+    with _PROBE_LOCK:
+        if _DEVICE is None:
+            _DEVICE = detect_device(binary)
+            print(f"[blender] renders on {_DEVICE}")
+        return _DEVICE
+
+
 def forget_installation() -> None:
     """Drop the cached probe.
 
@@ -165,9 +224,9 @@ def forget_installation() -> None:
     reason to call it -- a provider does not install Blender halfway through a
     render.
     """
-    global _PROBE
+    global _PROBE, _DEVICE
     with _PROBE_LOCK:
-        _PROBE = None
+        _PROBE = _DEVICE = None
 
 
 def installed_version() -> str | None:
@@ -304,6 +363,14 @@ def _file_chunks(path: Path, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
             yield chunk
 
 
+def _ran_out_of_gpu_memory(path: Path, tail_bytes: int = 65536) -> bool:
+    with path.open("rb") as log:
+        log.seek(0, os.SEEK_END)
+        log.seek(max(0, log.tell() - tail_bytes))
+        tail = log.read().decode("utf-8", errors="replace")
+    return bool(re.search(r"out of (gpu|memory)|CUDA_ERROR_OUT_OF_MEMORY|OPTIX_ERROR_\w*MEMORY", tail, re.IGNORECASE))
+
+
 def _last_log_line(path: Path, tail_bytes: int = 8192) -> str:
     """Read one diagnostic line without loading a many-hour render log."""
     with path.open("rb") as log:
@@ -408,6 +475,7 @@ def render_frame(
     source_url: str,
     output_url: str | Callable[[], str],
     job_id: str | None = None,
+    device: str | None = None,
     cancel: threading.Event | None = None,
     storage: httpx.Client | None = None,
 ) -> tuple[int, float]:
@@ -517,6 +585,11 @@ def render_frame(
             "-f",
             str(frame_number),
         ]
+        if engine_id == "CYCLES":
+            # Overrides the device saved in the customer's file. Without it
+            # Blender uses the processor unless this PC's owner once chose a
+            # GPU in Blender's settings. With it, a missing GPU is an error.
+            command += ["--", "--cycles-device", device or "CPU"]
 
         print(f"[blender] rendering frame {frame_number}")
         render_timeout = _render_timeout_s()
@@ -568,6 +641,8 @@ def render_frame(
         # deliberately coarse and truthful.
         if process.returncode != 0:
             last_line = _last_log_line(log_path)
+            if _ran_out_of_gpu_memory(log_path):
+                raise OutOfGpuMemory(f"frame {frame_number} needs more graphics memory than this machine has")
             raise BlenderError(
                 f"Blender exited with code {process.returncode}: {last_line[:500]}"
             )
