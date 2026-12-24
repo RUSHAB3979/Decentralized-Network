@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| **Status** | Proposed. Built and tested on Linux. Not yet run on Windows |
+| **Status** | Proposed. Streamed end to end on Linux only. On Windows, CI runs the agent's tests, but no real game or NVIDIA card has been tried |
 | **Date** | 2026-12-23 |
 | **Owner** | [@RUSHAB3979](https://github.com/RUSHAB3979) (R1 Architect) |
 | **Relates to** | [ADR 0002](0002-generated-vs-handbuilt.md): the owner overrode its hand-built boundary for this work on 2026-12-23. [ADR 0003](0003-inference-beachhead.md): inference stays the first product |
@@ -27,7 +27,10 @@ These are the parts to review by hand. Each row names the test that fails if the
 | Leases, `agent/core/lease.py` | Two machines do the same work, or an idle GPU looks busy | Renewed three times per lease. The agent's own clock ends it when the server is silent. A 409 stops the work | `test_core.py`, `test_billing.py` |
 | Token counts, `_settle_inference` | A provider invents usage | Counts are capped by the bytes really sent and returned | `test_a_provider_cannot_bill_for_tokens_it_did_not_deliver` |
 | Session time, `sessions.py` | The player pays for time with no picture | A stretch counts only when both ends reported a connection at both of its edges | `test_live_sessions.py` |
-| Keys and mouse, `controls.py` | Input reaches the owner's desktop | Sent only while the game window is in front. Combinations that leave it are refused. Everything held is released at the end | `test_live_sessions.py` (agent) |
+| Keys and mouse, `controls.py` | Input reaches the owner's desktop | Sent only while the game window is in front. Combinations that leave it are refused. Everything held is released at the end | `test_live_sessions.py` (agent), `test_input_reaches_the_game_and_nothing_else` |
+| Mouse position, `controls.py` | On a screen set to 150%, clicks land beside their target | The process works in real pixels | None: CI screens are set to 100%. Check it by hand |
+| Picture, `stream.py` | The player sees the owner's desktop, or a chat window covering the game | One window is captured by its handle, never the screen | `test_the_picture_is_the_game_and_not_what_covers_it`, skipped where Windows cannot capture |
+| Feeding the encoder, `stream.py` | It crashes on a frame and the stream stays up with no picture | The crash is reported and ends the stream | `test_a_stream_that_loses_its_picture_says_so_and_ends` |
 | Clean-up, `launcher.py`, `host.py` | A game keeps running after the player left | Success means the whole process tree is gone. If it is not, the machine takes no more sessions | `test_a_process_that_will_not_die_is_reported_and_blocks_recovery` |
 | Video files, `runtime/media.py` | A playlist posing as a video reads the owner's files | Allow-list of formats with no playlist types, local files only | `test_the_format_allow_list_is_what_stops_a_playlist` |
 | Video length | FFmpeg gives up halfway and reports success | The result must play as long as the original | `test_half_a_video_is_a_failure_not_a_shorter_video` |
@@ -40,7 +43,7 @@ These are the parts to review by hand. Each row names the test that fails if the
 - **It does not prove which model ran**, or that a render came from the customer's file.
 - **No game is approved.** The only title is our own stream test. Games need written permission first.
 - Game controllers are not supported. A launcher that hands over to a program already running, such as Steam, looks like the game closed.
-- Sound from one program only needs Windows build 20348 or newer. There is no fallback.
+- Games need Windows 10 version 2004 or newer, to take one program's picture and sound without the rest of the PC. Microsoft promises the sound part only from build 20348 (Windows 11). A PC that cannot do it offers the stream test and nothing else.
 - The packaged `.exe` does not include GStreamer, so it offers no live sessions yet. Run the agent from source for the pilot.
 - Not built: customer-requested model deployments, projects, price quotes, joining frames into a video, AI upscaling, real payments and payouts.
 
@@ -49,7 +52,7 @@ These are the parts to review by hand. Each row names the test that fails if the
 Deploy the orchestrator **before** any new agent, because older servers refuse the new heartbeat fields.
 
 1. Run a [coturn](https://github.com/coturn/coturn) relay with `use-auth-secret`. Set `TURN_URLS` and `TURN_STATIC_SECRET` on the orchestrator. Without them, sessions are refused with an explanation.
-2. On the provider's PC, install `agent/requirements.txt` and `agent/requirements-sessions.txt`. Install FFmpeg if it should convert videos.
+2. On the provider's PC, use Python 3.11 and install `agent/requirements.txt` and `agent/requirements-sessions.txt`. Install FFmpeg if it should convert videos.
 3. Approve the machine and the customer with the `/v1/operator/...` endpoints. Your own account needs `is_operator` set in the database.
 4. Start the stream test from **Cloud gaming** and use **Measure delay**.
 
@@ -57,7 +60,8 @@ Set `BILLING_ENFORCED=true` only after giving pilot accounts credit. From then o
 
 ## Before calling it ready
 
-- [ ] The Windows CI job is green (credential store, Job Object).
+- [ ] The Windows CI job is green (credential store, Job Object, keys and clicks), and its list of skipped tests has been read.
 - [ ] The stream test runs on a Windows PC with an NVIDIA card.
+- [ ] Clicks land on target there with the screen set to 150%.
 - [ ] Killing the agent there mid-session leaves no program running.
 - [ ] Delay and picture are measured over a real connection, not one laptop.

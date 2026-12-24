@@ -293,9 +293,17 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Install agent dependencies
-        run: pip install pytest==9.1.1 -r agent/requirements.txt
+        run: pip install pytest==9.1.1 -r agent/requirements.txt -r agent/requirements-sessions.txt
+      # Not on these machines. Without it every video test is skipped and the
+      # job still looks green.
+      - name: Install FFmpeg
+        run: |
+          choco install ffmpeg --no-progress -y
+          ffmpeg -version
+          ffprobe -version
+      # -rs lists what was skipped and why.
       - name: Pytest
-        run: pytest -q agent
+        run: pytest -rs agent
 
   # ---------------------------------------------------------------
   # 6.5 CONTEXT SERVER — startup knowledge base + MCP bridge
