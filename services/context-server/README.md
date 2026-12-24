@@ -16,7 +16,7 @@ docs/*.md + src/data.ts ──> resolvers.ts ──> GraphQL /graphql
                                             MCP HTTP /mcp
 ```
 
-`data.ts` holds structured startup facts. The resolver indexes all Markdown under `docs/` at startup, so `get_doc`, `list_docs`, and `search_context` reflect the tracked documents without a second index to maintain.
+`data.ts` holds structured startup facts. The resolver indexes all Markdown under `docs/` at startup, so `get_doc`, `list_docs`, and `search_context` reflect them without a second index to maintain. The documents are kept outside the repository: put a copy or a link at `docs/`, which Git ignores. Without one, only the README and the structured facts are served.
 
 ## Local client setup
 

@@ -1,9 +1,9 @@
 # `agent/core/`
 
 Three small modules with one thing in common: **when they are wrong, nothing raises.**
-[ADR 0002](../../docs/adr/0002-generated-vs-handbuilt.md) reserved them for the
+ADR 0002 reserved them for the
 founder to write by hand. The founder overrode that on 2026-12-23, so they need a
-careful human review instead. [ADR 0007](../../docs/adr/0007-live-sessions-media-and-credits.md)
+careful human review instead. ADR 0007
 lists what to look for.
 
 | Module | What it does | How it fails silently |

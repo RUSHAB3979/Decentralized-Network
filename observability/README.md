@@ -22,7 +22,8 @@
    states with their history. [Grafana import instructions](https://grafana.com/docs/grafana/latest/visualizations/dashboards/build-dashboards/import-dashboards/)
 5. Connect Alertmanager and route `{owner="sre",severity="sev1"}` to the named
    pilot responder. Before enabling paging, rehearse a database outage in staging
-   and confirm delivery and resolution with the responder. [Degraded service runbook](../docs/runbooks/orchestrator-degraded.md)
+   and confirm delivery and resolution with the responder. The steps are in the degraded service runbook,
+   `runbooks/orchestrator-degraded.md` in the project documents.
 
 Run the rules regression cases from the repository root with
 `promtool test rules observability/prometheus/pilot-rules.test.yml`.
@@ -30,7 +31,7 @@ Run the rules regression cases from the repository root with
 ## Full observability contract
 
 `prometheus/security-sre-rules.yml` defines alerts for the remaining contract in
-[Service objectives](../docs/sre/objectives-and-alerts.md). The pilot scrape
+the service objectives (`sre/objectives-and-alerts.md` in the project documents). The pilot scrape
 example loads only `pilot-rules.yml`. The full rule set requires application
 instrumentation and staging validation before enablement.
 
