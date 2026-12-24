@@ -53,8 +53,10 @@ _captures = False  # one program's window and sound, apart from the rest of the 
 
 def _stream_command() -> list[str] | None:
     if getattr(sys, "frozen", False):
-        # The packaged app does not carry GStreamer. Say so by offering nothing.
-        return None
+        # A folder of its own beside the app, for owners who want live sessions.
+        # The app unpacks itself at every start and this is several times larger.
+        packaged = Path(sys.executable).with_name("GPUStream") / "GPUStream.exe"
+        return [str(packaged)] if packaged.is_file() else None
     # SESSION_PYTHON is for systems where GStreamer's bindings belong to a
     # different interpreter than the agent's (most Linux distributions).
     return [os.getenv("SESSION_PYTHON") or sys.executable, "-m", "agent.sessions.stream"]
@@ -65,6 +67,7 @@ def probe() -> None:
     global _encoder, _captures
     command = _stream_command()
     if command is None:
+        print("[sessions] no GPUStream folder beside this app; live sessions are off")
         return
     try:
         process = launcher.Contained([*command, "--probe"], ROOT, stdout=subprocess.PIPE, text=True)

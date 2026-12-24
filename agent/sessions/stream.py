@@ -178,6 +178,7 @@ class _TestPicture:
 
     def __init__(self, source) -> None:
         self._source, self._flips = source, 0
+        self._pad_buttons, self.has_pads = 0, True
 
     def allowed(self) -> bool:
         return True
@@ -198,6 +199,12 @@ class _TestPicture:
     def move(self, dx: int, dy: int) -> None: ...
     def point(self, x: float, y: float) -> None: ...
     def wheel(self, steps: int) -> None: ...
+
+    def pad(self, buttons: int, left: int, right: int, sticks: tuple[int, int, int, int]) -> bool:
+        """A flip per press, so a controller can be tried without a game."""
+        pressed, self._pad_buttons = buttons & ~self._pad_buttons, buttons
+        self._flip(bool(pressed))
+        return True
 
 
 def can_capture() -> bool:
@@ -308,6 +315,7 @@ class Stream:
             raise RuntimeError("the capture or the encoder did not start")
         threading.Thread(target=self._move_frames, name="frames", daemon=True).start()
         self.GLib.timeout_add_seconds(STATS_EVERY_S, self._stats)
+        self.GLib.timeout_add(500, self._watch_controller)
         try:
             self.loop.run()
         finally:
@@ -401,6 +409,11 @@ class Stream:
                 if not self.stopping.is_set():
                     self.gate.handle(text)
 
+    def _watch_controller(self) -> bool:
+        with self._controls_lock:
+            self.gate.check_silence()
+        return not self.stopping.is_set()
+
     def _release_controls(self) -> None:
         with self._controls_lock:
             self.gate.release_all()
@@ -422,7 +435,7 @@ class Stream:
             frames, size, self._frames, self._bytes = self._frames, self._bytes, 0, 0
             if self.connected:
                 # Lets the page say why keys do nothing, instead of looking broken.
-                self.channel.emit("send-string", json.dumps({"t": "host", "front": self.target.allowed()}))
+                self.channel.emit("send-string", json.dumps({"t": "host", "front": self.target.allowed(), "pad": self.target.has_pads}))
             if self.connected:
                 self.bitrate.update(lost)
                 self._apply_bitrate()
@@ -440,10 +453,58 @@ class Stream:
         self.loop.quit()
 
 
+_PARTS = (
+    "webrtcbin", "nicesrc", "nicesink", "dtlsenc", "dtlsdec", "srtpenc", "srtpdec", "sctpenc", "sctpdec", "rtpbin",
+    "h264parse", "rtph264pay", "opusenc", "rtpopuspay", "audioconvert", "audioresample", "appsink", "appsrc",
+    "videotestsrc", "audiotestsrc", "queue", "d3d11screencapturesrc", "d3d11convert", "d3d11upload", "d3d11download",
+    "wasapi2src", "nvd3d11h264enc",
+)
+_PART_SETTINGS = {
+    "d3d11screencapturesrc": {
+        "capture-api": "wgc", "window-capture-mode": "client", "show-cursor": "true", "window-handle": "1",
+    },
+    "wasapi2src": {
+        "loopback": "true", "low-latency": "true", "loopback-mode": "include-process-tree", "loopback-target-pid": "1",
+    },
+}
+
+
+def missing_parts() -> list[str]:
+    """What a Windows session needs and this GStreamer does not have.
+
+    An owner would only see that live sessions are off, so the packaged version
+    is not released before this list is empty.
+    """
+    _glib, Gst, _sdp, _rtc = _gst()
+    missing = []
+    for name in _PARTS:
+        # NVIDIA's encoder only registers where there is an NVIDIA card. Its
+        # plugin file has to be there on every machine.
+        found = Gst.Registry.get().find_plugin("nvcodec") if name == "nvd3d11h264enc" else Gst.ElementFactory.find(name)
+        if found is None:
+            missing.append(name)
+    for name, values in _PART_SETTINGS.items():
+        if name in missing:
+            continue
+        element = Gst.ElementFactory.make(name)
+        unknown = _configure(Gst, element, values)
+        missing += [f"{name}.{setting}" for setting in sorted(unknown)]
+        for setting, value in values.items():
+            if setting not in unknown:
+                got = element.get_property(setting)
+                if getattr(got, "value_nick", str(got).lower()) != value:
+                    missing.append(f"{name}.{setting}={value}")
+    return missing
+
+
 def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
     if sys.platform == "win32":
         controls.use_real_pixels()
+    if "--self-test" in arguments:
+        missing = missing_parts()
+        emit("self-test", missing=missing, capture=can_capture())
+        return 1 if missing else 0
     if "--probe" in arguments:
         try:
             found = find_encoder()

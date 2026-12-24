@@ -87,15 +87,56 @@ Limits:
 - Nothing expires on its own, and jobs outside a project cannot be deleted by the customer. How long to keep files is still open (Y13).
 - Deleting a project keeps its charges and job records, without the project and file names.
 
+## A customer's own model
+
+A customer rents one machine that runs one model for them alone, and pays for the minutes it is ready instead of by the token. The code is in `orchestrator/deployments.py` and `agent/runtime/hosted_model.py`.
+
+A model is offered only after an operator reviewed it and recorded its licence, evidence and exact digest. A machine takes part only if its owner set `MODEL_SPACE_GB`. If the machine is lost, another one takes over within the same time limit.
+
+| How it could go wrong quietly | What prevents it | Test |
+|---|---|---|
+| The publisher put other weights behind the same name | The digest is compared after the download and before anything is loaded. A difference ends the deployment | `test_weights_that_were_not_reviewed_are_never_loaded` |
+| The model does not fit, so Ollama runs part of it on the processor: right answers, many times slower | The agent asks Ollama how much is on the card and refuses if it is not all of it | `test_a_model_that_is_partly_on_the_processor_is_refused` |
+| A download breaks off inside a reply that says HTTP 200 | The reply is read to its end and must say "success" | `test_a_bad_download_is_noticed_although_the_reply_says_200` |
+| The customer pays after the machine vanished | Billing stops at its last report, not at the end of its lease | `test_a_silent_machine_is_paid_to_its_last_word_and_replaced` |
+| While it starts, requests go to a shared machine and are charged by the token | They are refused with the reason | `test_a_request_never_goes_to_a_machine_that_was_not_rented_for_it` |
+| A rented machine answers someone else, or renders | Every kind of claim checks for it | `test_a_rented_machine_answers_only_its_customer` |
+| The owner's own model is replaced or deleted | Only models this agent downloaded are deleted. Another version of the same name means the machine declines | `test_the_owners_other_version_is_not_replaced` |
+| Customers' models fill the owner's disk | They are written down before the download and deleted afterwards, also after a crash or a broken download. 10 GB always stays free | `test_what_a_crash_left_behind_is_deleted_at_the_next_start`, `test_an_interrupted_download_leaves_no_partial_files` |
+
+"Ready" is the machine's own word. A customer whose requests fail has to stop the deployment.
+
+## AI upscaling
+
+The preset `upscale-2x` doubles a video of up to 1080p with [ArtCNN](https://github.com/Artoriuz/ArtCNN) C4F16, a small neural network (MIT), through FFmpeg's `libplacebo` filter. It is made for drawn and rendered pictures. On a Blender render it came 5 dB closer to the original than Lanczos resizing. On a fractal it was no better.
+
+| How it could go wrong quietly | What prevents it | Test |
+|---|---|---|
+| The network does not run, and FFmpeg still delivers a plainly stretched video and reports success | A machine is offered only if the picture differs with and without the network. A job fails if the filter logs any problem | `test_a_machine_is_not_offered_for_upscaling_when_the_network_changes_nothing`, `test_a_network_that_does_not_run_fails_the_job` |
+| A video stored as RGB skips the network | It is converted first | `test_a_picture_stored_as_rgb_still_goes_through_the_network` |
+| A PC without a usable graphics card works on it for days | Software Vulkan drivers do not count | `test_a_software_graphics_driver_does_not_count` |
+| An older agent is given a job it cannot do | The agent has to ask for upscaling work | `test_upscaling_waits_for_a_machine_that_proved_it_can` |
+
+## Game controllers
+
+The browser sends a controller's whole state, and the agent passes it to a virtual Xbox 360 controller. That needs the [ViGEmBus](https://github.com/nefarius/ViGEmBus) driver, which the owner installs or does not. The agent never installs it. **Its author retired it in 2023**, so problems found in it will not be fixed. Without it, the page tells the player that this host has no controller support.
+
+| How it could go wrong quietly | What prevents it | Test |
+|---|---|---|
+| A stick stays pushed after the browser froze or the connection dropped | The browser repeats a state that is not at rest. After a second without news the agent lets go | `test_a_controller_is_let_go_when_the_player_goes_silent` |
+| The driver fails while a stick is pushed, and it stays pushed | The virtual controller is unplugged | `test_a_controller_whose_driver_fails_is_unplugged_not_left_pushed` |
+| The Guide button opens Windows' or Steam's menu over the game | It is never passed on | `test_a_controller_is_passed_on_without_its_guide_button` |
+| Another program on the PC reads the controller | Every program can. It is at rest whenever the game is not in front | `test_a_controller_is_let_go_with_everything_else` |
+
 ## What this does not do
 
 - **It is not a sandbox.** A Windows Job Object stops leftovers, not attacks. [The accepted design](../security/render-sandbox-design.md) needs a full virtual machine with its own GPU, on certified hardware. Until then the per-account and per-machine approval gates stay.
 - **It does not prove which model ran**, or that a render came from the customer's file.
 - **No game is approved.** The only title is our own stream test. Games need written permission first.
-- Game controllers are not supported. A launcher that hands over to a program already running, such as Steam, looks like the game closed.
+- Controllers have no vibration, and only one per player works. A launcher that hands over to a program already running, such as Steam, looks like the game closed.
 - Games need Windows 10 version 2004 or newer, to take one program's picture and sound without the rest of the PC. Microsoft promises the sound part only from build 20348 (Windows 11). A PC that cannot do it offers the stream test and nothing else.
-- The packaged `.exe` does not include GStreamer, so it offers no live sessions yet. Run the agent from source for the pilot.
-- Not built: customer-requested model deployments, AI upscaling, real payments and payouts.
+- `GPUProvider.exe` hosts live sessions only with the `GPUStream` folder beside it. See `packaging/README.md`.
+- Not built: real payments and payouts.
 
 ## Turning it on
 
@@ -105,7 +146,8 @@ Deploy the orchestrator **before** any new agent, because older servers refuse t
 2. On the provider's PC, use Python 3.11 and install `agent/requirements.txt` and `agent/requirements-sessions.txt`. Install FFmpeg if it should convert videos.
 3. Approve the machine and the customer with the `/v1/operator/...` endpoints. Your own account needs `is_operator` set in the database.
 4. For renders and videos, build the web app with `VITE_RENDER_STORAGE_ORIGIN` set to the address in `RENDER_STORAGE_ENDPOINT`, without a path. Without it the browser blocks every upload. The bucket must also allow `PUT` from the web app's address in its CORS settings. The storage key needs permission to delete objects, or projects can never be deleted. `PROJECT_STORAGE_GB` sets how much each customer may keep (10 unless set).
-5. Start the stream test from **Cloud gaming** and use **Measure delay**.
+5. For customers' own models, add each reviewed model with `PUT /v1/operator/models`. `ollama list` shows only the start of the digest; `/api/tags` has all of it. Then set `deployments_enabled` for the customer with `/v1/operator/customers/access`, and `MODEL_SPACE_GB` on the provider's PC.
+6. Start the stream test from **Cloud gaming** and use **Measure delay**.
 
 Set `BILLING_ENFORCED=true` only after giving pilot accounts credit. From then on a customer with no credit gets HTTP 402.
 
@@ -114,5 +156,8 @@ Set `BILLING_ENFORCED=true` only after giving pilot accounts credit. From then o
 - [ ] The Windows CI job is green (credential store, Job Object, keys and clicks), and its list of skipped tests has been read.
 - [ ] The stream test runs on a Windows PC with an NVIDIA card.
 - [ ] Clicks land on target there with the screen set to 150%.
+- [ ] The CI job did not skip the controller test, or a controller was tried by hand on that PC.
+- [ ] `GPUStream.exe --self-test` reports nothing missing there.
+- [ ] A model that needs a graphics card was loaded and answered there.
 - [ ] Killing the agent there mid-session leaves no program running.
 - [ ] Delay and picture are measured over a real connection, not one laptop.

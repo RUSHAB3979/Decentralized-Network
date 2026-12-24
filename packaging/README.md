@@ -11,12 +11,33 @@ cd web-client; npm run build:desktop; cd ..
 The script uses `agent\env\Scripts\python.exe`, installs PyInstaller into that
 virtualenv, and writes the result to `packaging\dist\GPUProvider.exe`. It does
 not collect the repository, `agent\env`, `web-client` sources, or `services` —
-only the `agent.app` import graph plus two sets of data files.
+only the `agent.app` import graph plus three sets of data files.
+
+## Live sessions: the GPUStream folder
+
+```powershell
+.\packaging\build.ps1 -WithSessions
+```
+
+This also writes `packaging\dist\GPUStream\`, about 290 MB. Ship it only to
+owners who host live sessions, as a folder beside `GPUProvider.exe`. The app looks
+for `GPUStream\GPUStream.exe` there and says in its log when it finds none.
+
+It is separate because `GPUProvider.exe` unpacks itself at every start. With
+GStreamer inside, every owner would wait for that, and every start would give an
+antivirus program hundreds more files to look at.
+
+The build ends with `GPUStream.exe --self-test`, which lists every part a session
+needs and fails if one is missing. Under Wine it always reports the three
+`d3d11screencapturesrc` settings, because Wine has no window capture.
+
+GStreamer is LGPL. Its DLLs stay separate files that an owner can replace, and
+the GPL encoder packages are not included.
 
 ## What the spec ships as data, and why it has to
 
 The tray icon is still drawn with PIL at runtime and is still not a data file.
-The two that are:
+The three that are:
 
 **`agent\ui\web\`** — the compiled dashboard. `pywebview` loads it as a
 `file://` URL, so it is read from disk at runtime rather than imported, and
@@ -24,6 +45,9 @@ import-graph analysis cannot see it. If it is missing the window opens and
 paints nothing, with no error anywhere. The spec therefore checks for
 `desktop.html` and aborts the build rather than producing an executable whose
 only symptom is a blank window.
+
+**`agent\runtime\ArtCNN_C4F16.glsl`** — the upscaling network (MIT, licence text
+inside). Without it the app never offers upscaling, and raises no error.
 
 **pywebview's .NET interop assemblies** — `Microsoft.Web.WebView2.Core.dll`,
 `Microsoft.Web.WebView2.WinForms.dll`, `WebBrowserInterop.x64.dll`, and a

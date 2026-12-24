@@ -19,7 +19,7 @@ import pytest
 
 from agent import identity
 from agent.core import meter
-from agent.sessions import controls, host, launcher, profiles, stream
+from agent.sessions import controls, gamepad, host, launcher, profiles, stream
 
 SID = "ses_" + "a" * 32
 
@@ -79,6 +79,10 @@ class Recorder:
     def wheel(self, steps):
         self.log.append(("wheel", steps))
 
+    def pad(self, *state):
+        self.log.append(("pad", *state))
+        return True
+
 
 @pytest.fixture
 def pad():
@@ -132,6 +136,64 @@ def test_mouse_movement_is_bounded_and_a_flood_is_cut_off(pad):
     for _ in range(controls.MAX_MESSAGES_PER_S + 500):
         send(t="m", x=1, y=0)
     assert len(out.log) <= controls.MAX_MESSAGES_PER_S
+
+
+# ------------------------------------------------------------------ controllers
+
+RELEASED = ("pad", 0, 0, 0, (0, 0, 0, 0))
+
+
+def test_a_controller_is_passed_on_without_its_guide_button(pad):
+    out, send = pad
+    assert send(t="g", b=0x1000 | 0x0400, l=255, r=0, s=[-32768, 32767, 0, 5])
+    assert out.log == [("pad", 0x1000, 255, 0, (-32768, 32767, 0, 5))]
+
+
+@pytest.mark.parametrize("change", [
+    {"b": -1}, {"b": 65536}, {"b": True}, {"b": 1.5}, {"l": 256}, {"r": None}, {"s": [0, 0, 0]}, {"s": [0, 0, 0, 40000]},
+    {"s": [0, 0, 0, "1"]}, {"s": "0000"}, {"s": None}, {"s": [0, 0, 0, 0.5]},
+])
+def test_a_malformed_controller_state_does_nothing(pad, change):
+    out, send = pad
+    assert send(**{"t": "g", "b": 1, "l": 0, "r": 0, "s": [0, 0, 0, 0], **change}) is False
+    assert out.log == []
+
+
+def test_a_controller_is_let_go_when_the_player_goes_silent(monkeypatch):
+    """A frozen browser with a stick pushed would keep the character running."""
+    clock = [100.0]
+    monkeypatch.setattr(controls.time, "monotonic", lambda: clock[0])
+    out = Recorder()
+    gate = controls.Gate(out)
+    push = json.dumps({"t": "g", "b": 0, "l": 0, "r": 0, "s": [0, 32767, 0, 0]})
+    gate.handle(push)
+    clock[0] += 0.9
+    gate.check_silence()
+    assert out.log[-1] != RELEASED
+    clock[0] += 0.2
+    gate.check_silence()
+    gate.check_silence()
+    assert out.log.count(RELEASED) == 1
+
+
+def test_a_controller_is_let_go_with_everything_else(pad):
+    out, send = pad
+    send(t="g", b=1, l=0, r=0, s=[0, 0, 0, 0])
+    send(t="up")
+    assert out.log[-1] == RELEASED
+    send(t="g", b=1, l=0, r=0, s=[0, 0, 0, 0])
+    out.front = False
+    out.log.clear()
+    assert not send(t="g", b=1, l=0, r=0, s=[0, 0, 0, 0])
+    assert out.log == [RELEASED], "a controller reaches every program, not only the one in front"
+
+
+def test_the_driver_messages_have_the_layout_its_header_gives():
+    sizes = [gamepad.ctypes.sizeof(kind) for kind in (gamepad.Request, gamepad.PlugIn, gamepad.Report)]
+    assert sizes == [8, 16, 20]
+    assert [hex(code) for code in (gamepad.PLUG_IN, gamepad.CHECK_VERSION, gamepad.WAIT_READY, gamepad.SUBMIT)] == [
+        "0x2aa004", "0x2aa00c", "0x2aa010", "0x2aa808",
+    ]
 
 
 # ------------------------------------------------------------------ stream settings
@@ -368,5 +430,15 @@ def test_a_machine_without_an_encoder_offers_nothing(monkeypatch):
     monkeypatch.setattr(host, "_stream_command", lambda: [sys.executable, "-c", "print('nonsense')"])
     host.probe()
     assert host.capability().titles == ()
+
+
+def test_the_packaged_app_uses_the_stream_program_beside_it_and_nothing_else(monkeypatch, tmp_path):
+    """Its own .exe is not a Python: started as one, it would open a second app."""
     monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.undo()
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "GPUProvider.exe"))
+    monkeypatch.setenv("SESSION_PYTHON", "/usr/bin/python3")
+    assert host._stream_command() is None
+    packaged = tmp_path / "GPUStream" / "GPUStream.exe"
+    packaged.parent.mkdir()
+    packaged.touch()
+    assert host._stream_command() == [str(packaged)]

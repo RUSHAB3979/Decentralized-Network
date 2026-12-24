@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from agent.sessions import controls, launcher
+from agent.sessions import controls, gamepad, launcher
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="needs a Windows desktop")
 needs_gstreamer = pytest.mark.skipif(find_spec("gstreamer_libs") is None, reason="requirements-sessions.txt is not installed")
@@ -106,6 +106,66 @@ def test_input_reaches_the_game_and_nothing_else(apps):
     assert [KEY_W, True] not in private.got("key") and private.got("button") == []
 
 
+def test_a_pc_without_the_controller_driver_says_so_and_keeps_working(apps, monkeypatch):
+    monkeypatch.setattr(gamepad, "driver_path", lambda: None)
+    injector = controls.WindowsInjector(apps("game", CORAL).window)
+    assert injector.has_pads is False and injector.pad(0x1000, 0, 0, (0, 0, 0, 0)) is False
+    with pytest.raises(OSError, match="not installed"):
+        gamepad.VirtualPad()
+
+
+def test_a_controller_whose_driver_fails_is_unplugged_not_left_pushed(apps, monkeypatch):
+    calls = []
+
+    class Failing:
+        def send(self, *state):
+            calls.append(state)
+            if len(calls) > 1:
+                raise OSError("the driver stopped answering")
+
+        def close(self):
+            calls.append("unplugged")
+
+    monkeypatch.setattr(gamepad, "driver_path", lambda: "somewhere")
+    monkeypatch.setattr(gamepad, "VirtualPad", Failing)
+    injector = controls.WindowsInjector(apps("game", CORAL).window)
+    assert injector.pad(0, 0, 0, (32767, 0, 0, 0)) is True
+    assert injector.pad(*controls.PAD_REST) is False
+    assert calls[-1] == "unplugged" and injector.has_pads is False
+
+
+class _Pad(gamepad.ctypes.Structure):
+    """XINPUT_STATE: what a game reads."""
+
+    _fields_ = [("packet", gamepad.ctypes.c_uint32), ("buttons", gamepad.ctypes.c_uint16), ("left", gamepad.ctypes.c_uint8),
+                ("right", gamepad.ctypes.c_uint8), ("sticks", gamepad.ctypes.c_int16 * 4)]
+
+
+def _pads():
+    """Every controller Windows shows to games right now."""
+    found, xinput = [], gamepad.ctypes.WinDLL("xinput1_4")
+    for slot in range(4):
+        state = _Pad()
+        if xinput.XInputGetState(slot, gamepad.ctypes.byref(state)) == 0:
+            found.append((state.buttons, state.left, state.right, tuple(state.sticks)))
+    return found
+
+
+@pytest.mark.skipif(sys.platform != "win32" or gamepad.driver_path() is None, reason="the ViGEmBus driver is not installed")
+def test_a_game_sees_the_controller_and_it_is_gone_afterwards():
+    before = len(_pads())
+    pad = gamepad.VirtualPad()
+    try:
+        pushed = (0x1000, 255, 0, (-32768, 32767, 0, 5))
+        pad.send(*pushed)
+        assert wait_for(lambda: pushed in _pads()), _pads()
+        pad.send(*controls.PAD_REST)
+        assert wait_for(lambda: pushed not in _pads())
+    finally:
+        pad.close()
+    assert wait_for(lambda: len(_pads()) == before), "the controller stayed plugged in"
+
+
 def run_gstreamer(code, *arguments):
     """In a process of its own, like the real thing."""
     done = subprocess.run(
@@ -115,34 +175,9 @@ def run_gstreamer(code, *arguments):
     return json.loads(done.stdout.strip().splitlines()[-1])
 
 
-PARTS = """
-import json
-from agent.sessions import stream
-_glib, Gst, _sdp, _rtc = stream._gst()
-needed = '''webrtcbin nicesrc nicesink dtlsenc dtlsdec srtpenc srtpdec sctpenc sctpdec rtpbin h264parse
-rtph264pay opusenc rtpopuspay audioconvert audioresample appsink appsrc videotestsrc audiotestsrc queue
-d3d11screencapturesrc d3d11convert d3d11upload d3d11download wasapi2src'''.split()
-missing = [name for name in needed if Gst.ElementFactory.find(name) is None]
-settings = {
-    "d3d11screencapturesrc": {"capture-api": "wgc", "window-capture-mode": "client", "show-cursor": "true", "window-handle": "1"},
-    "wasapi2src": {"loopback": "true", "low-latency": "true", "loopback-mode": "include-process-tree", "loopback-target-pid": "1"},
-}
-for name, values in settings.items():
-    if name in missing: continue
-    element = Gst.ElementFactory.make(name)
-    unknown = stream._configure(Gst, element, values)
-    missing += [f"{name}.{setting}" for setting in unknown]
-    for setting, value in values.items():
-        if setting in unknown: continue
-        got = element.get_property(setting)
-        if getattr(got, "value_nick", str(got).lower()) != value: missing.append(f"{name}.{setting}={value}")
-print(json.dumps({"version": Gst.version_string(), "missing": missing, "capture": stream.can_capture()}))
-"""
-
-
 @needs_gstreamer
 def test_everything_the_stream_names_is_in_the_packages():
-    parts = run_gstreamer(PARTS)
+    parts = run_gstreamer("import sys; from agent.sessions import stream; stream.main(['--self-test'])")
     assert parts["missing"] == [] and parts["capture"] is True
 
 

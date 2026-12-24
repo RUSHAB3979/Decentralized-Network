@@ -38,6 +38,13 @@ SCAN_CODES: dict[str, int] = {
 _ALT, _CTRL = {"AltLeft", "AltRight"}, {"ControlLeft", "ControlRight"}
 MAX_MESSAGE_BYTES = 256
 MAX_MESSAGES_PER_S = 1500
+# The Guide button (0x0400) is missing on purpose: Windows and Steam open their
+# own menus over the game with it.
+PAD_BUTTONS = 0xF3FF
+PAD_REST = (0, 0, 0, (0, 0, 0, 0))
+# The browser repeats a controller that is not at rest several times a second.
+# After this long without news it has frozen, with a stick still pushed.
+PAD_SILENCE_S = 1.0
 
 
 class Injector(Protocol):
@@ -48,6 +55,7 @@ class Injector(Protocol):
     def move(self, dx: int, dy: int) -> None: ...
     def point(self, x: float, y: float) -> None: ...
     def wheel(self, steps: int) -> None: ...
+    def pad(self, buttons: int, left: int, right: int, sticks: tuple[int, int, int, int]) -> bool: ...
 
 
 class Gate:
@@ -59,6 +67,7 @@ class Gate:
         self._buttons: set[int] = set()
         self._window, self._count = 0.0, 0
         self._focused_at = -1.0
+        self._pad_at: float | None = None  # when a pad that is not at rest was last heard of
 
     def handle(self, text: str) -> bool:
         """True if something was pressed, moved or released."""
@@ -96,6 +105,8 @@ class Gate:
                 self._out.point(x, y)
             elif kind == "w":
                 self._out.wheel(_bounded(message["y"], 10))
+            elif kind == "g":
+                return self._pad(message, now)
             else:
                 return False
         except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
@@ -130,6 +141,30 @@ class Gate:
         self._out.button(index, down)
         return True
 
+    def _pad(self, message: dict, now: float) -> bool:
+        """A controller's whole state, so a lost or late message corrects itself."""
+        buttons, left, right = message["b"], message["l"], message["r"]
+        sticks = message["s"]
+        for value, top in ((buttons, 0xFFFF), (left, 255), (right, 255)):
+            if type(value) is not int or not 0 <= value <= top:
+                return False
+        if not isinstance(sticks, list) or len(sticks) != 4:
+            return False
+        if any(type(value) is not int or not -32768 <= value <= 32767 for value in sticks):
+            return False
+        state = (buttons & PAD_BUTTONS, left, right, tuple(sticks))
+        self._pad_at = None if state == PAD_REST else now
+        return self._out.pad(*state)
+
+    def check_silence(self) -> None:
+        """Call often. Lets a controller go that its player's browser forgot."""
+        if self._pad_at is not None and time.monotonic() - self._pad_at > PAD_SILENCE_S:
+            self._rest_pad()
+
+    def _rest_pad(self) -> None:
+        self._pad_at = None
+        self._out.pad(*PAD_REST)
+
     def release_all(self) -> None:
         """Let go of everything. Ignores allowed(): letting go is always safe."""
         for code in list(self._keys):
@@ -138,6 +173,8 @@ class Gate:
             self._out.button(index, False)
         self._keys.clear()
         self._buttons.clear()
+        if self._pad_at is not None:
+            self._rest_pad()
 
 
 def _bounded(value: object, limit: int) -> int:
@@ -150,6 +187,8 @@ def _bounded(value: object, limit: int) -> int:
 if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
+
+    from agent.sessions import gamepad
 
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
 
@@ -188,6 +227,8 @@ if sys.platform == "win32":
 
         def __init__(self, window: int) -> None:
             self._window = window
+            self._pad: gamepad.VirtualPad | None = None
+            self.has_pads = gamepad.driver_path() is not None
 
         def allowed(self) -> bool:
             return _user32.GetForegroundWindow() == self._window
@@ -228,3 +269,23 @@ if sys.platform == "win32":
 
         def wheel(self, steps: int) -> None:
             self._mouse(0x0800, data=steps * 120)
+
+        def pad(self, buttons: int, left: int, right: int, sticks: tuple[int, int, int, int]) -> bool:
+            if not self.has_pads:
+                return False
+            try:
+                # Plugged in at the first touch: many games switch their button
+                # hints to a controller as soon as one appears.
+                if self._pad is None:
+                    self._pad = gamepad.VirtualPad()
+                self._pad.send(buttons, left, right, sticks)
+            except OSError as exc:
+                # The page then says that controllers do not work here.
+                print(f"[controls] no virtual controller: {exc}", file=sys.stderr)
+                self.has_pads = False
+                # Left plugged in, it would keep the last stick pushed for good.
+                if self._pad is not None:
+                    self._pad.close()
+                    self._pad = None
+                return False
+            return True

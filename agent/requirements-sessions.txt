@@ -1,7 +1,8 @@
 # Only for machines that host live sessions. Everything else runs without it.
 #
 # Separate from requirements.txt because it is large (about 100 MB) and is not
-# in the packaged .exe. It gives the agent no new reach: the stream talks to the
+# in GPUProvider.exe: the packaged version is a folder of its own, built by
+# packaging/GPUStream.spec. It gives the agent no new reach: the stream talks to the
 # relay the orchestrator names, and to nothing else.
 #
 # These are the parts of gstreamer-bundle the stream uses. The bundle itself

@@ -9,6 +9,26 @@ import { readSignals, sendSignal } from './sessionApi';
 const FAST_POLL_MS = 400;
 const SLOW_POLL_MS = 3000;
 const STATS_MS = 2000;
+const PAD_REPEAT_MS = 250;
+const PAD_REST = '{"t":"g","b":0,"l":0,"r":0,"s":[0,0,0,0]}';
+// Standard gamepad button number -> Xbox bit. 6 and 7 are the triggers. The
+// Guide button is not sent: it opens menus on the host, over the game.
+const PAD_BITS = {
+  0: 0x1000, 1: 0x2000, 2: 0x4000, 3: 0x8000, 4: 0x0100, 5: 0x0200, 8: 0x0020, 9: 0x0010,
+  10: 0x0040, 11: 0x0080, 12: 0x0001, 13: 0x0002, 14: 0x0004, 15: 0x0008,
+};
+
+const stick = (value) => Math.round(Math.max(-1, Math.min(1, value || 0)) * 32767);
+
+/** One controller's state as a message for the host. */
+export function padMessage(pad) {
+  let bits = 0;
+  for (const [index, bit] of Object.entries(PAD_BITS)) if (pad.buttons[index]?.pressed) bits |= bit;
+  const trigger = (index) => Math.round((pad.buttons[index]?.value ?? 0) * 255);
+  // Browsers count down as positive, Xbox controllers count up.
+  const [lx, ly, rx, ry] = pad.axes;
+  return JSON.stringify({ t: 'g', b: bits, l: trigger(6), r: trigger(7), s: [stick(lx), -stick(ly) || 0, stick(rx), -stick(ry) || 0] });
+}
 
 export const canPlay = () =>
   Boolean(window.RTCRtpReceiver?.getCapabilities?.('video')?.codecs.some((c) => /h264/i.test(c.mimeType)));
@@ -20,7 +40,7 @@ const wait = (ms, signal) =>
   });
 
 export class StreamClient {
-  constructor({ session, fresh, onStream, onConnection, onHost, onStats, onError }) {
+  constructor({ session, fresh, onStream, onConnection, onHost, onStats, onError, onPad }) {
     this.id = session.session_id;
     this.config = {
       iceServers: session.ice_servers,
@@ -28,7 +48,7 @@ export class StreamClient {
       bundlePolicy: 'max-bundle',
     };
     this.fresh = fresh;
-    this.on = { onStream, onConnection, onHost, onStats, onError };
+    this.on = { onStream, onConnection, onHost, onStats, onError, onPad };
     this.abort = new AbortController();
     this.held = { frames: 0, at: 0, received: 0, lost: 0, bytes: 0 };
     this.playing = false;
@@ -138,6 +158,29 @@ export class StreamClient {
 
   releaseAll() {
     this.send({ t: 'up' });
+    this.padSent = PAD_REST;
+  }
+
+  /** Called for every picture the browser draws, while this page is in front. */
+  readPad() {
+    // An empty slot is null, and some devices, such as wheels, have no known layout.
+    const pads = [...(navigator.getGamepads?.() ?? [])].filter((pad) => pad?.connected);
+    const pad = pads.find((entry) => entry.mapping === 'standard');
+    const found = pad ? 'ready' : pads.length ? 'unknown' : null;
+    if (found !== this.padFound) {
+      this.padFound = found;
+      this.on.onPad?.(found);
+    }
+    if (!document.hasFocus() || document.hidden) return;
+    // Unplugged with a stick pushed counts as let go.
+    const message = pad ? padMessage(pad) : PAD_REST;
+    const now = performance.now();
+    // One that is not at rest is repeated. The host lets go when that stops.
+    const due = message !== PAD_REST && now - this.padAt > PAD_REPEAT_MS;
+    if ((message === (this.padSent ?? PAD_REST) && !due) || this.channel?.readyState !== 'open') return;
+    this.channel.send(message);
+    this.padSent = message;
+    this.padAt = now;
   }
 
   fromHost(data) {
@@ -199,6 +242,12 @@ export class StreamClient {
     for (const [target, name] of [[element, 'blur'], [window, 'blur'], [document, 'visibilitychange'], [window, 'pagehide']]) {
       listen(target, name, () => this.releaseAll());
     }
+    const readPad = () => {
+      if (options.signal.aborted) return;
+      this.readPad();
+      requestAnimationFrame(readPad);
+    };
+    readPad();
     return () => { this.releaseAll(); local.abort(); };
   }
 

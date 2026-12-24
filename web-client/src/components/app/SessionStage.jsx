@@ -36,6 +36,13 @@ const Summary = ({ session, onNavigate, home }) => (
   </section>
 );
 
+function padText(pad, hostPads) {
+  if (pad === 'unknown') return 'Your controller has a layout this browser does not know, so it cannot be used here.';
+  if (pad === 'ready' && !hostPads) return 'Your controller is connected, but this host does not support controllers. Use the mouse and keyboard.';
+  if (pad === 'ready') return 'Controller connected. The Guide button is not sent.';
+  return hostPads ? 'To use a controller, connect it and press a button on it.' : 'This host does not support controllers.';
+}
+
 export default function SessionStage({ sessionId, onNavigate }) {
   const [session, setSession] = useState(null);
   const [error, setError] = useState('');
@@ -44,6 +51,8 @@ export default function SessionStage({ sessionId, onNavigate }) {
   const [connection, setConnection] = useState('new');
   const [stats, setStats] = useState(null);
   const [hostInFront, setHostInFront] = useState(true);
+  const [hostPads, setHostPads] = useState(true);
+  const [pad, setPad] = useState(null);
   const [muted, setMuted] = useState(false);
   const [showStats, setShowStats] = useState(false);
   const [delay, setDelay] = useState(null);
@@ -81,7 +90,8 @@ export default function SessionStage({ sessionId, onNavigate }) {
       const fresh = attempt === 0 && takeFirstConnection(sessionId);
       client.current = new StreamClient({
         session: full, fresh, onStream: play, onStats: setStats, onError: setStreamError,
-        onConnection: setConnection, onHost: ({ front }) => setHostInFront(front),
+        onConnection: setConnection, onPad: setPad,
+        onHost: (host) => { setHostInFront(host.front); setHostPads(Boolean(host.pad)); },
       });
       detach = client.current.attach(video.current);
     };
@@ -223,6 +233,7 @@ export default function SessionStage({ sessionId, onNavigate }) {
             <button type="button" onClick={stop} disabled={!session || busy || session.state === 'ending'} className="btn-coral ml-auto min-h-11"><Square className="h-4 w-4" />End session</button>
           </div>
           <p className="mt-3 text-sm text-slate-400" role="status">{locked ? 'The mouse is captured. Press Escape to free it.' : 'Click the picture to send keys. Shortcuts that leave the game, such as Alt+Tab, are blocked on the host.'}</p>
+          <p className="mt-1 text-sm text-slate-400" role="status">{padText(pad, hostPads)}</p>
         </>
       )}
     </div>

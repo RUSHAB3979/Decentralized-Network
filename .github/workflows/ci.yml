@@ -301,9 +301,21 @@ jobs:
           choco install ffmpeg --no-progress -y
           ffmpeg -version
           ffprobe -version
+      # The driver behind virtual game controllers. Its author retired it, and a
+      # runner may refuse it, so this step may fail. The test is then skipped.
+      - name: Install the controller driver
+        continue-on-error: true
+        timeout-minutes: 3
+        run: choco install vigembus --no-progress -y
       # -rs lists what was skipped and why.
       - name: Pytest
         run: pytest -rs agent
+      # What owners get is this folder, not the Python source.
+      - name: Build the stream program and check that it is complete
+        run: |
+          pip install pyinstaller==6.22.3
+          pyinstaller --noconfirm --distpath dist packaging/GPUStream.spec
+          dist/GPUStream/GPUStream.exe --self-test
 
   # ---------------------------------------------------------------
   # 6.5 CONTEXT SERVER — startup knowledge base + MCP bridge
