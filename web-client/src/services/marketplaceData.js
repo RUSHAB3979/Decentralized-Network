@@ -10,7 +10,7 @@ export const WORKLOAD_PRODUCTS = [
   },
   {
     id: 'models',
-    eyebrow: 'Next product track',
+    eyebrow: 'Available in prototype',
     title: 'Model APIs',
     description: 'Call approved open-source models through one metered, OpenAI-compatible gateway.',
     accent: 'violet',

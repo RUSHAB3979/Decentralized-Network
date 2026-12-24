@@ -11,10 +11,10 @@ import {
   revokeOwnedNode,
 } from '../../services/providerAuthApi';
 
-const PANEL = 'rounded-xl border border-white/10 bg-[#0d111a] p-5 sm:p-7';
-const BUTTON = 'inline-flex items-center justify-center gap-2 rounded-lg border border-white/15 px-3 py-2 text-sm font-medium text-slate-100 hover:bg-white/8 disabled:opacity-50';
-const PRIMARY = 'inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-300 px-4 py-2 text-sm font-semibold text-emerald-950 hover:bg-emerald-200 disabled:opacity-50';
-const INPUT = 'mt-2 w-full rounded-lg border border-white/15 bg-[#080b12] px-3 py-2.5 text-sm text-white focus:border-emerald-300 focus:outline-none';
+const PANEL = 'rounded-3xl bg-ink-900 p-5 sm:p-8';
+const BUTTON = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-full border border-white/20 px-4 text-sm font-semibold text-slate-100 transition-colors hover:bg-white/10 disabled:opacity-50';
+const PRIMARY = 'inline-flex min-h-11 items-center justify-center gap-2 rounded-full bg-coral-500 px-5 text-[15px] font-semibold text-ink-950 transition-colors hover:bg-coral-400 disabled:opacity-50';
+const INPUT = 'mt-2 w-full rounded-xl border border-white/15 bg-ink-950 px-4 py-3 text-base text-white focus:border-coral-500 focus:outline-none';
 const TABS = [
   { label: 'Machines', icon: Server },
   { label: 'Enrolment keys', icon: KeyRound },
@@ -80,7 +80,7 @@ function ProviderSignIn({ mode, authenticate }) {
 
   return (
     <section className={PANEL + ' mx-auto w-full max-w-md'}>
-      <h1 className="text-2xl font-semibold tracking-tight">
+      <h1 className="display text-2xl">
         {signup ? 'Create a provider account' : 'Sign in to the provider console'}
       </h1>
       <p className="mt-2 text-sm leading-6 text-slate-400">
@@ -114,7 +114,7 @@ function ProviderSignIn({ mode, authenticate }) {
           {busy ? 'Please wait…' : signup ? 'Create provider account' : 'Sign in'}
         </button>
       </form>
-      <a className="mt-5 inline-block text-sm font-medium text-emerald-300 hover:underline" href={signup ? '#/provider/login' : '#/provider/signup'}>
+      <a className="mt-5 inline-block text-sm font-semibold text-white underline underline-offset-4" href={signup ? '#/provider/login' : '#/provider/signup'}>
         {signup ? 'Sign in to an existing provider account' : 'Create a provider account'}
       </a>
     </section>
@@ -142,6 +142,26 @@ function RevokeControl({ label, onConfirm, disabled }) {
   );
 }
 
+const BADGE = 'inline-flex items-center gap-2 rounded-full px-3 py-1 text-[13px] font-semibold';
+const TONE = {
+  Approved: 'bg-emerald-300 text-ink-950',
+  'Awaiting approval': 'bg-amber-200 text-ink-950',
+  Revoked: 'bg-ink-800 text-slate-300',
+};
+
+/** One live reading. Without a maximum there is nothing honest to fill a bar
+ *  against, so the bar is only drawn for percentages. */
+function Reading({ label, value, unit, percent }) {
+  if (value == null) return null;
+  return (
+    <div className="min-w-0">
+      <dt className="text-[13px] text-slate-400">{label}</dt>
+      <dd className="mt-0.5 font-display text-lg font-semibold tabular-nums">{value}<span className="ml-1 font-sans text-sm font-medium text-slate-400">{unit}</span></dd>
+      {percent != null && <div className="mt-2 h-2 rounded-full bg-ink-950"><div className="h-full rounded-full bg-coral-500" style={{ width: `${Math.min(100, Math.max(0, percent))}%` }} /></div>}
+    </div>
+  );
+}
+
 function MachinesPanel({ token, invalidate, onEnrol }) {
   const nodes = useProviderCollection(fetchOwnedNodes, token, invalidate);
   const [busy, setBusy] = useState(false);
@@ -166,8 +186,8 @@ function MachinesPanel({ token, invalidate, onEnrol }) {
     <section className={PANEL}>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h2 className="text-lg font-semibold">Your machines</h2>
-          <p className="mt-1 text-sm text-slate-400">Review heartbeat and work approval for machines in this account.</p>
+          <h2 className="text-2xl font-bold tracking-tight">Your machines</h2>
+          <p className="mt-1.5 text-[15px] text-slate-300">Review heartbeat and work approval for machines in this account.</p>
         </div>
         <button className={BUTTON} type="button" onClick={nodes.refresh}>Refresh</button>
       </div>
@@ -175,8 +195,8 @@ function MachinesPanel({ token, invalidate, onEnrol }) {
       {message && <p className={`mt-4 text-sm ${message.error ? 'text-red-300' : 'text-emerald-300'}`} role={message.error ? 'alert' : 'status'}>{message.text}</p>}
       {!nodes.items && !nodes.error && <p className="mt-6 text-sm text-slate-400" role="status">Loading machines…</p>}
       {nodes.items?.length === 0 && (
-        <div className="mt-5 rounded-lg border border-dashed border-white/15 p-5">
-          <p className="text-sm text-slate-300">This account has no enrolled machines.</p>
+        <div className="mt-5 rounded-2xl bg-ink-850 p-6">
+          <p className="text-base text-slate-200">This account has no enrolled machines.</p>
           <button className={PRIMARY + ' mt-3'} type="button" onClick={onEnrol}>Set up a machine</button>
         </div>
       )}
@@ -187,36 +207,42 @@ function MachinesPanel({ token, invalidate, onEnrol }) {
             const state = node.revoked_at ? 'Revoked' : node.inference_eligible || node.render_eligible ? 'Approved' : 'Awaiting approval';
             const heartbeat = node.liveness === 'online' ? 'Online' : node.liveness === 'offline' ? 'Offline' : 'No heartbeat yet';
             return (
-              <li key={node.node_id} className="flex flex-wrap items-start justify-between gap-4 rounded-lg border border-white/10 bg-[#090d14] p-4">
-                <div className="min-w-0 flex-1 basis-56">
-                  <h3 className="wrap-anywhere text-sm font-semibold">{name}</h3>
-                  {node.hostname && <p className="mt-1 wrap-anywhere font-mono text-xs text-slate-400">{node.node_id}</p>}
-                  <p className="mt-2 text-sm text-slate-300">
-                    {state}{!node.revoked_at && ` · ${heartbeat}`}
+              <li key={node.node_id} className="rounded-2xl bg-ink-850 p-5 sm:p-6">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="min-w-0 flex-1 basis-40">
+                  <h3 className="wrap-anywhere text-lg font-bold">{name}</h3>
+                  {node.hostname && <p className="mt-0.5 wrap-anywhere font-mono text-[13px] text-slate-400">{node.node_id}</p>}
+                  <p className="mt-3 flex flex-wrap gap-2">
+                    <span className={`${BADGE} ${TONE[state]}`}>{state}</span>
+                    {!node.revoked_at && <span className={`${BADGE} bg-ink-950 text-slate-200`}><span className={`h-2 w-2 rounded-full ${node.liveness === 'online' ? 'bg-emerald-400' : 'bg-slate-500'}`} />{heartbeat}</span>}
+                    {!node.revoked_at && (node.inference_eligible || node.render_eligible) && node.liveness === 'online' && (
+                      <span className={`${BADGE} bg-ink-950 text-slate-200`}>{node.accepts_work ? 'Accepting work' : 'Work paused'}</span>
+                    )}
                   </p>
-                  {node.last_heartbeat_at && (
-                    <p className="mt-1 text-xs text-slate-400">Last heartbeat {formatTime(node.last_heartbeat_at)}</p>
-                  )}
-                  {!node.revoked_at && (node.inference_eligible || node.render_eligible) && (
-                    <p className="mt-1 text-xs text-slate-400">
-                      {[node.inference_eligible && 'Inference', node.render_eligible && 'Render'].filter(Boolean).join(', ')}
-                      {node.liveness === 'online' && (node.accepts_work ? ' · Accepting work' : ' · Work paused')}
-                    </p>
-                  )}
-                  {node.liveness === 'online' && !node.revoked_at && (
-                    <p className="mt-2 wrap-anywhere text-xs text-slate-300">
-                      {[
-                        node.gpu_name,
-                        node.vram_total_mb != null && `${node.vram_total_mb} MB VRAM`,
-                        node.gpu_utilisation_pct != null && `${node.gpu_utilisation_pct}% GPU load`,
-                        node.temperature_c != null && `${node.temperature_c} °C`,
-                        node.ollama_reachable ? 'Ollama reachable' : 'Ollama unavailable',
-                      ].filter(Boolean).join(' · ')}
-                    </p>
-                  )}
                 </div>
                 {!node.revoked_at && (
                   <RevokeControl label={`Revoke machine ${name}`} disabled={busy} onConfirm={() => revoke(node.node_id)} />
+                )}
+                </div>
+                {node.liveness === 'online' && !node.revoked_at && (
+                  <>
+                    <dl className="mt-5 grid grid-cols-2 gap-5 sm:grid-cols-3">
+                      <Reading label="GPU load" value={node.gpu_utilisation_pct} unit="%" percent={node.gpu_utilisation_pct} />
+                      <Reading label="Temperature" value={node.temperature_c} unit="°C" />
+                      <Reading label="Video memory" value={node.vram_total_mb != null ? (node.vram_total_mb / 1024).toFixed(0) : null} unit="GB" />
+                    </dl>
+                    <p className="mt-4 wrap-anywhere text-sm text-slate-300">
+                      {[node.gpu_name, node.ollama_reachable ? 'Ollama reachable' : 'Ollama unavailable'].filter(Boolean).join(', ')}
+                    </p>
+                  </>
+                )}
+                {(node.last_heartbeat_at || (!node.revoked_at && (node.inference_eligible || node.render_eligible))) && (
+                  <p className="mt-3 text-[13px] text-slate-400">
+                    {[
+                      !node.revoked_at && (node.inference_eligible || node.render_eligible) && `Approved for ${[node.inference_eligible && 'inference', node.render_eligible && 'rendering'].filter(Boolean).join(' and ')}`,
+                      node.last_heartbeat_at && `Last heartbeat ${formatTime(node.last_heartbeat_at)}`,
+                    ].filter(Boolean).join('. ')}
+                  </p>
                 )}
               </li>
             );
@@ -278,16 +304,16 @@ function EnrolmentPanel({ token, invalidate }) {
     <section className={PANEL}>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="max-w-xl">
-          <h2 className="text-lg font-semibold">Enrolment keys</h2>
+          <h2 className="text-2xl font-bold tracking-tight">Enrolment keys</h2>
           <p className="mt-1 text-sm leading-6 text-slate-400">Generate a key, then paste it into the Windows provider app. Each key expires after 15 minutes and can be used once.</p>
         </div>
         <button className={PRIMARY} type="button" onClick={issue} disabled={busy || Boolean(issued)}>Generate key</button>
       </div>
       {error && <p className="mt-4 text-sm text-red-300" role="alert">{error}</p>}
       {issued && (
-        <div className="mt-5 rounded-lg border border-emerald-300/25 bg-emerald-300/5 p-4">
+        <div className="mt-5 rounded-2xl bg-cobalt-600 p-5">
           <label htmlFor="issued-enrolment-key" className="block text-sm font-semibold">One-time enrolment key</label>
-          <p className="mt-1 text-sm text-slate-300">Copy it now. The console only shows the full key once.</p>
+          <p className="mt-1 text-sm text-white/90">Copy it now. The console only shows the full key once.</p>
           <input className={INPUT + ' font-mono'} id="issued-enrolment-key" value={issued.key} readOnly autoComplete="off" onFocus={(event) => event.currentTarget.select()} />
           <div className="mt-3 flex flex-wrap gap-2">
             <button className={BUTTON} type="button" onClick={copy}>{copied ? 'Copied' : 'Copy key'}</button>
@@ -308,10 +334,10 @@ function EnrolmentPanel({ token, invalidate }) {
             const status = key.revoked_at ? 'Revoked' : key.redeemed_at ? 'Used' :
               new Date(key.expires_at).getTime() <= Date.now() ? 'Expired' : 'Active';
             return (
-              <li key={key.enrolment_key_id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-white/10 p-3">
+              <li key={key.enrolment_key_id} className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-ink-850 p-4">
                 <div>
                   <span className="font-mono text-sm text-slate-200">{key.key_prefix}…</span>
-                  <p className="mt-1 text-xs text-slate-400">{status} · Expires {formatTime(key.expires_at)}</p>
+                  <p className="mt-1 text-[13px] text-slate-400">{status} · Expires {formatTime(key.expires_at)}</p>
                 </div>
                 {status === 'Active' && (
                   <RevokeControl label={`Revoke key ${key.key_prefix}`} disabled={busy} onConfirm={() => revoke(key.enrolment_key_id)} />
@@ -326,7 +352,7 @@ function EnrolmentPanel({ token, invalidate }) {
 }
 
 const JOB_STATUS = {
-  claimed: ['Claimed', 'text-cyan-200'],
+  claimed: ['Claimed', 'text-cobalt-300'],
   completed: ['Completed', 'text-emerald-300'],
   failed: ['Failed', 'text-red-300'],
   lease_expired: ['Lease expired', 'text-amber-200'],
@@ -339,28 +365,28 @@ function JobsPanel({ token, invalidate }) {
     <section className={PANEL}>
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h2 className="text-lg font-semibold">Recent jobs</h2>
-          <p className="mt-1 text-sm text-slate-400">Up to 50 recent claims by machines on this account.</p>
+          <h2 className="text-2xl font-bold tracking-tight">Recent jobs</h2>
+          <p className="mt-1.5 text-[15px] text-slate-300">Up to 50 recent claims by machines on this account.</p>
         </div>
         <button className={BUTTON} type="button" onClick={jobs.refresh}>Refresh</button>
       </div>
       {jobs.error && <p className="mt-4 text-sm text-red-300" role="alert">{jobs.error}</p>}
       {!jobs.items && !jobs.error && <p className="mt-6 text-sm text-slate-400" role="status">Loading jobs…</p>}
       {jobs.items?.length === 0 && (
-        <p className="mt-5 rounded-lg border border-dashed border-white/15 p-5 text-sm text-slate-300">No work has been claimed yet.</p>
+        <p className="mt-5 rounded-2xl bg-ink-850 p-6 text-base text-slate-200">No work has been claimed yet.</p>
       )}
       {!!jobs.items?.length && (
-        <ul className="mt-5 divide-y divide-white/10 rounded-lg border border-white/10 bg-[#090d14]">
+        <ul className="mt-5 divide-y divide-white/12 rounded-2xl bg-ink-850">
           {jobs.items.map((job) => {
             const [status, tone] = JOB_STATUS[job.status];
             return (
               <li key={`${job.workload}:${job.work_id}`} className="grid gap-3 p-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
                 <div className="min-w-0">
-                  <h3 className="text-sm font-medium">{job.workload === 'inference' ? 'Model inference' : 'Blender frame'}</h3>
-                  <p className="mt-1 wrap-anywhere font-mono text-xs text-slate-400">{job.work_id}</p>
-                  <p className="mt-1 wrap-anywhere text-xs text-slate-400">Machine {job.node_id}</p>
+                  <h3 className="text-base font-semibold">{job.workload === 'inference' ? 'Model inference' : 'Blender frame'}</h3>
+                  <p className="mt-1 wrap-anywhere font-mono text-[13px] text-slate-400">{job.work_id}</p>
+                  <p className="mt-1 wrap-anywhere text-[13px] text-slate-400">Machine {job.node_id}</p>
                 </div>
-                <div className="min-w-0 text-xs text-slate-400 sm:text-right">
+                <div className="min-w-0 text-[13px] text-slate-400 sm:text-right">
                   <p className={`text-sm font-medium ${tone}`}>{status}</p>
                   <p className="mt-1">Claimed {formatTime(job.claimed_at)}</p>
                   {job.completed_at && <p className="mt-1">Finished {formatTime(job.completed_at)}</p>}
@@ -380,20 +406,20 @@ function ProviderWorkspace({ session }) {
 
   return (
     <>
-      <div className="mb-7 flex flex-wrap items-start justify-between gap-4">
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-4 rounded-3xl bg-cobalt-500 p-6 text-white sm:p-9">
         <div className="min-w-0">
-          <h1 className="text-3xl font-semibold tracking-tight">Provider console</h1>
-          <p className="mt-1 wrap-anywhere text-sm text-slate-400">{provider.display_name || provider.email}</p>
-          <p className="mt-2 wrap-anywhere text-xs text-slate-400">
-            Provider account ID <code className="text-slate-200">{provider.provider_account_id}</code>
+          <h1 className="display text-[clamp(1.8rem,3.4vw,2.6rem)]">Provider console</h1>
+          <p className="mt-3 wrap-anywhere text-base text-white/90">{provider.display_name || provider.email}</p>
+          <p className="mt-1 wrap-anywhere text-sm text-white/80">
+            Provider account ID <code className="text-white">{provider.provider_account_id}</code>
           </p>
         </div>
-        <button type="button" className={BUTTON} onClick={session.logout}><LogOut className="size-4" /> Sign out</button>
+        <button type="button" className={BUTTON + ' border-white/50'} onClick={session.logout}><LogOut className="size-4" /> Sign out</button>
       </div>
-      <nav aria-label="Provider console sections" className="mb-4 flex flex-wrap gap-2 border-b border-white/10 pb-4">
+      <nav aria-label="Provider console sections" className="mb-4 flex gap-2 overflow-x-auto py-1">
         {TABS.map(({ label, icon: Icon }) => (
           <button key={label} aria-pressed={tab === label} type="button" onClick={() => setTab(label)}
-            className={BUTTON + (tab === label ? ' border-emerald-300/40 bg-emerald-300/10 text-emerald-100' : '')}>
+            className={'inline-flex min-h-11 shrink-0 items-center gap-2 rounded-full px-5 text-[15px] font-semibold transition-colors ' + (tab === label ? 'bg-white text-ink-950' : 'bg-ink-900 text-slate-200 hover:bg-ink-800')}>
             <Icon className="size-4" /> {label}
           </button>
         ))}
@@ -403,7 +429,7 @@ function ProviderWorkspace({ session }) {
       {tab === 'Jobs' && <JobsPanel token={token} invalidate={invalidate} />}
       {tab === 'Earnings' && (
         <section className={PANEL}>
-          <h2 className="text-lg font-semibold">Earnings preview</h2>
+          <h2 className="text-2xl font-bold tracking-tight">Earnings preview</h2>
           <p className="mt-2 text-sm text-slate-400">Earnings and payouts will become available after usage metering is enabled.</p>
         </section>
       )}
@@ -416,14 +442,14 @@ export default function ProviderConsolePage({ route, onNavigate }) {
   const mode = route === '/provider/signup' ? 'signup' : 'login';
 
   return (
-    <div className="min-h-screen bg-[#070a12] text-slate-100">
-      <header className="border-b border-white/10">
+    <div className="min-h-screen bg-ink-950 text-slate-100">
+      <header>
         <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-6">
-          <a href={import.meta.env.BASE_URL} className="inline-flex items-center gap-2 text-sm font-semibold"><Logo className="size-8" /> GPUOrbit</a>
-          <a href="#/app" className="inline-flex items-center gap-2 text-sm text-slate-300 hover:text-white"><ArrowLeft className="size-4" /> Customer console</a>
+          <a href={import.meta.env.BASE_URL} className="inline-flex items-center gap-3 text-lg font-bold tracking-tight"><Logo className="size-9" /> GPUOrbit</a>
+          <a href="#/app" className="inline-flex items-center min-h-11 gap-2 text-[15px] font-medium text-slate-300 hover:text-white"><ArrowLeft className="size-4" /> Customer console</a>
         </div>
       </header>
-      <main className="mx-auto max-w-5xl px-4 py-7 sm:px-6 sm:py-12">
+      <main className="mx-auto max-w-5xl px-4 pb-16 pt-3 sm:px-6">
         {session.status === 'loading' && <p role="status" className="text-sm text-slate-300">Checking provider session…</p>}
         {session.status === 'error' && (
           <section className={PANEL} role="alert">

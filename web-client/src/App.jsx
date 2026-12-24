@@ -7,7 +7,6 @@ import Marketplace from './components/Marketplace';
 import GameRail from './components/GameRail';
 import CTA from './components/CTA';
 import Footer from './components/Footer';
-import GlowCursor from './components/fx/GlowCursor';
 import AuthPage from './components/AuthPage';
 import AppShell from './components/app/AppShell';
 import MarketplaceDashboard from './components/app/MarketplaceDashboard';
@@ -21,9 +20,9 @@ import ProviderConsolePage from './components/app/ProviderConsolePage';
 import BillingPage from './components/app/BillingPage';
 import { useSession } from './hooks/useSession';
 /**
- * NodeForge — liquid-GPU landing page.
- * Art direction: obsidian canvas, iridescent fluid ribbon, wireframe globe,
- * Instrument Serif display × Space Grotesk body × JetBrains mono telemetry.
+ * GPUOrbit. Art direction: flat cobalt, ink, ice and coral colour fields with one
+ * illustrated orbit scene. Unbounded for headings, Space Grotesk for text, and
+ * JetBrains Mono only for code, ids and model names. Tokens live in index.css.
  */
 const App = () => {
     const basePath = import.meta.env.BASE_URL.replace(/\/$/, '');
@@ -69,8 +68,8 @@ const App = () => {
         // stored token has not been checked yet and doing either produces a
         // visible flash of the wrong page on every reload.
         if (session.status === 'loading') {
-            return (<div className="grid min-h-[100svh] place-items-center bg-[#03040c] text-slate-500">
-        <p className="font-mono text-[11px] uppercase tracking-[0.24em]">Restoring session…</p>
+            return (<div className="grid min-h-[100svh] place-items-center bg-ink-950 text-slate-300">
+        <p className="text-base">Restoring session…</p>
       </div>);
         }
         if (session.status === 'anonymous') {
@@ -80,12 +79,12 @@ const App = () => {
             // The session may be perfectly valid; we could not check it. Saying
             // "signed out" here would be a guess, and the wrong one -- it would
             // send someone to re-enter a password that is not the problem.
-            return (<div className="grid min-h-[100svh] place-items-center bg-[#03040c] px-6 text-center">
+            return (<div className="grid min-h-[100svh] place-items-center bg-ink-950 px-6 text-center">
         <div className="max-w-md">
-          <p className="font-mono text-[11px] uppercase tracking-[0.24em] text-amber-300">Orchestrator unreachable</p>
-          <p className="mt-4 text-sm leading-6 text-slate-400">{session.error}</p>
-          <p className="mt-2 text-sm leading-6 text-slate-500">Your session has not been ended — this is a connection problem. Start the orchestrator and try again.</p>
-          <button type="button" onClick={session.refresh} className="btn-liquid mt-7 !inline-flex !py-3">Retry</button>
+          <h1 className="display text-2xl text-white">We can’t reach the server</h1>
+          <p className="mt-4 text-base leading-7 text-slate-300">{session.error}</p>
+          <p className="mt-2 text-base leading-7 text-slate-400">Your session has not been ended — this is a connection problem. Start the orchestrator and try again.</p>
+          <button type="button" onClick={session.refresh} className="btn-coral mt-7">Retry</button>
         </div>
       </div>);
         }
@@ -103,8 +102,7 @@ const App = () => {
         if (route === '/app/billing') page = <BillingPage onNavigate={navigate}/>;
         return <AppShell currentRoute={route} onNavigate={navigate} session={session}>{page}</AppShell>;
     }
-    return (<div className="relative min-h-screen bg-[#03040c]">
-    <GlowCursor />
+    return (<div className="relative min-h-screen bg-ink-950">
     <Nav />
     <main>
       <Hero />

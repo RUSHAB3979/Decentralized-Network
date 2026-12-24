@@ -1,105 +1,159 @@
 import React, { useEffect, useRef } from 'react';
 /**
- * LiquidRibbon — a slow iridescent fluid band rendered on canvas.
- * Layered sine fields + drifting palette, reacts softly to the pointer.
- * The NodeForge signature backdrop.
+ * LiquidRibbon: silk-like fluid that drifts across a colour field and swells
+ * toward the pointer. Decorative, drawn on one canvas.
+ *
+ * Text sits on top of this, so the palettes are built around contrast rather
+ * than taste alone. On cobalt the text is white and on the left, so the fluid is
+ * darker than the field there and only turns bright on the right, behind the
+ * picture. On coral the text is ink, so every stop is lighter than the field.
  */
-const LiquidRibbon = ({ className = '' }) => {
+const PALETTES = {
+    cobalt: [
+        [[0, '#1a1fb4', .75], [.42, '#4a1fe0', .8], [.68, '#8a5bff', .85], [1, '#ff9ad5', .9]],
+        [[0, '#1721a8', .7], [.46, '#1b46e6', .75], [.72, '#38c6ff', .8], [1, '#b9f3ff', .85]],
+        [[0, '#2a16b0', .6], [.5, '#5a2bea', .7], [.76, '#ff7552', .85], [1, '#ffc2a8', .85]],
+        [[0, '#1a2bc4', .6], [.5, '#2b5cf5', .6], [.78, '#9fb4ff', .7], [1, '#ffffff', .75]],
+    ],
+    coral: [
+        [[0, '#ff9177', .7], [.5, '#ffb08f', .8], [1, '#ffd0a6', .9]],
+        [[0, '#ff8a86', .6], [.55, '#ff9fb4', .8], [1, '#ffc3e4', .9]],
+        [[0, '#ffa27a', .5], [.6, '#ffc58c', .7], [1, '#fff0d8', .85]],
+    ],
+};
+const STEPS = 72;
+const STRANDS = 9;
+const smooth = (x) => x * x * (3 - 2 * x);
+
+/** `flow` is where the fluid enters and leaves, as fractions of the height. */
+const LiquidRibbon = ({ className = '', palette = 'cobalt', flow = [.94, .3], flowSmall = [.86, .68] }) => {
     const canvasRef = useRef(null);
-    const mouse = useRef({ x: -1000, y: -1000, energy: 0 });
+    const [from, to] = flow;
+    const [fromSmall, toSmall] = flowSmall;
     useEffect(() => {
         const canvas = canvasRef.current;
-        if (!canvas)
-            return;
-        const ctx = canvas.getContext('2d');
+        const ctx = canvas?.getContext('2d');
         if (!ctx)
             return;
+        const ribbons = PALETTES[palette];
+        const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        const pointer = { x: 0, y: 0, tx: 0, ty: 0, energy: 0 };
         let w = 0;
         let h = 0;
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const resize = () => {
-            const r = canvas.parentElement?.getBoundingClientRect();
-            w = r ? r.width : innerWidth;
-            h = r ? r.height : innerHeight;
-            canvas.width = Math.max(1, Math.floor(w * dpr));
-            canvas.height = Math.max(1, Math.floor(h * dpr));
-            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        };
-        resize();
-        const ro = new ResizeObserver(resize);
-        if (canvas.parentElement)
-            ro.observe(canvas.parentElement);
-        const onMove = (e) => {
-            const r = canvas.getBoundingClientRect();
-            mouse.current.x = e.clientX - r.left;
-            mouse.current.y = e.clientY - r.top;
-            mouse.current.energy = Math.min(1, mouse.current.energy + 0.05);
-        };
-        addEventListener('pointermove', onMove, { passive: true });
-        // Iridescent palette stops (hue wheel sample)
-        const stops = [
-            { h: 248, s: 92, l: 62 }, // indigo
-            { h: 190, s: 95, l: 60 }, // cyan
-            { h: 315, s: 88, l: 66 }, // magenta
-            { h: 155, s: 80, l: 58 }, // teal-green
-        ];
-        const BANDS = 5;
         let raf = 0;
-        const frame = (t) => {
-            mouse.current.energy *= 0.96;
+        let visible = true;
+
+        const draw = (t) => {
             ctx.clearRect(0, 0, w, h);
-            const cx = w / 2;
-            const cy = h * 0.5;
-            for (let b = 0; b < BANDS; b++) {
-                ctx.beginPath();
-                const baseY = cy + (b - (BANDS - 1) / 2) * 30;
-                const thick = 40 + b * 14 + mouse.current.energy * 22;
-                const steps = 60;
-                for (let s = 0; s <= steps; s++) {
-                    const u = s / steps;
+            const small = w < 760;
+            const [start, end] = small ? [fromSmall, toSmall] : [from, to];
+            const amp = Math.min(h * .13, 120);
+            const reach = Math.min(w * .22, 260);
+            pointer.x += (pointer.tx - pointer.x) * .09;
+            pointer.y += (pointer.ty - pointer.y) * .09;
+            pointer.energy *= .975;
+
+            ribbons.forEach((stops, i) => {
+                const phase = i * 1.55;
+                const width = amp * (small ? .62 : 1) * (1 - i * .1);
+                const mid = [];
+                const half = [];
+                for (let s = 0; s <= STEPS; s++) {
+                    const u = s / STEPS;
                     const x = u * w;
-                    // 3 stacked sines, different frequencies/speeds
-                    const dx = (x - mouse.current.x) / Math.max(1, w);
-                    const dy = (baseY - mouse.current.y) / Math.max(1, h);
-                    const d2 = dx * dx * 4 + dy * dy * 9;
-                    const ripple = Math.exp(-d2 * 3.2) * mouse.current.energy * 34;
-                    const y = baseY +
-                        Math.sin(u * Math.PI * 1.6 + t * 0.00028 + b * 0.9) * 46 +
-                        Math.sin(u * Math.PI * 3.4 - t * 0.00042 + b * 1.4) * 22 +
-                        Math.sin(u * Math.PI * 6.2 + t * 0.0006 + b) * 8 +
-                        ripple;
-                    if (s === 0)
-                        ctx.moveTo(x, y);
-                    else
-                        ctx.lineTo(x, y);
+                    let y = h * (start + (end - start) * smooth(u))
+                        + (i - (ribbons.length - 1) / 2) * amp * .34
+                        + amp * (.62 * Math.sin(u * 5.6 + t * .00034 + phase)
+                            + .3 * Math.sin(u * 11.5 - t * .00047 + phase * 1.7)
+                            + .1 * Math.sin(u * 21 + t * .00073 + phase));
+                    // The pointer bends the fluid toward itself and thickens it.
+                    const near = pointer.energy * Math.exp(-(((x - pointer.x) / reach) ** 2) - ((y - pointer.y) / (reach * .9)) ** 2);
+                    y += (pointer.y - y) * near * .5;
+                    mid.push(y);
+                    // Signed on purpose: where it crosses zero the ribbon turns over.
+                    half.push(width * (.3 + .7 * Math.sin(u * 6.4 - t * .00041 + phase * 2.1)) * (1 + near * .9));
                 }
-                // hue drifts over time per band
-                const stop = stops[b % stops.length];
-                const hue = stop.h + Math.sin(t * 0.00012 + b) * 26;
-                const grad = ctx.createLinearGradient(0, 0, w, 0);
-                grad.addColorStop(0, `hsla(${hue}, ${stop.s}%, ${stop.l}%, 0)`);
-                grad.addColorStop(0.5, `hsla(${hue}, ${stop.s}%, ${stop.l}%, ${0.28 + b * 0.04})`);
-                grad.addColorStop(1, `hsla(${(hue + 40) % 360}, ${stop.s}%, ${stop.l}%, 0)`);
-                ctx.strokeStyle = grad;
-                ctx.lineWidth = thick;
-                ctx.lineCap = 'round';
-                ctx.stroke();
-            }
-            // Chrome sheen: faint light area above the ribbon core
-            const sheen = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(w, h) * 0.42);
-            sheen.addColorStop(0, 'rgba(196,181,253,0.06)');
-            sheen.addColorStop(1, 'transparent');
-            ctx.fillStyle = sheen;
-            ctx.fillRect(0, 0, w, h);
-            raf = requestAnimationFrame(frame);
+
+                // Sliding the gradient is what makes the colour shimmer.
+                const slide = Math.sin(t * .00021 + phase) * w * .07;
+                const paint = ctx.createLinearGradient(slide, 0, w + slide, 0);
+                stops.forEach(([at, colour, alpha]) => paint.addColorStop(at, colour + Math.round(alpha * 255).toString(16).padStart(2, '0')));
+                ctx.fillStyle = paint;
+                ctx.strokeStyle = paint;
+
+                ctx.beginPath();
+                for (let s = 0; s <= STEPS; s++)
+                    ctx.lineTo((s / STEPS) * w, mid[s] - half[s]);
+                for (let s = STEPS; s >= 0; s--)
+                    ctx.lineTo((s / STEPS) * w, mid[s] + half[s]);
+                ctx.globalAlpha = .62;
+                ctx.fill();
+
+                // Fine threads across the width give it the sheen of silk.
+                ctx.globalAlpha = .8;
+                ctx.lineWidth = 1.1;
+                for (let k = 0; k <= STRANDS; k++) {
+                    const across = (k / STRANDS) * 2 - 1;
+                    ctx.beginPath();
+                    for (let s = 0; s <= STEPS; s++)
+                        ctx.lineTo((s / STEPS) * w, mid[s] + half[s] * across);
+                    ctx.stroke();
+                }
+                ctx.globalAlpha = 1;
+            });
         };
-        raf = requestAnimationFrame(frame);
+
+        const loop = (t) => {
+            draw(t);
+            raf = requestAnimationFrame(loop);
+        };
+        // Runs only while it can be seen: off screen or in a background tab it
+        // costs nothing, which matters on the laptops this product runs on.
+        const sync = () => {
+            cancelAnimationFrame(raf);
+            if (visible && !document.hidden && !still)
+                raf = requestAnimationFrame(loop);
+        };
+        const resize = () => {
+            const box = canvas.getBoundingClientRect();
+            const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+            w = box.width;
+            h = box.height;
+            canvas.width = Math.max(1, Math.round(w * dpr));
+            canvas.height = Math.max(1, Math.round(h * dpr));
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            // Resizing clears the canvas, so repaint now rather than flash.
+            draw(still ? 9000 : performance.now());
+        };
+        const onMove = (event) => {
+            const box = canvas.getBoundingClientRect();
+            pointer.tx = event.clientX - box.left;
+            pointer.ty = event.clientY - box.top;
+            if (pointer.energy < .02) {
+                pointer.x = pointer.tx;
+                pointer.y = pointer.ty;
+            }
+            pointer.energy = Math.min(1, pointer.energy + .06);
+        };
+
+        const sizes = new ResizeObserver(resize);
+        const views = new IntersectionObserver(([entry]) => {
+            visible = entry.isIntersecting;
+            sync();
+        });
+        sizes.observe(canvas);
+        views.observe(canvas);
+        document.addEventListener('visibilitychange', sync);
+        if (!still)
+            addEventListener('pointermove', onMove, { passive: true });
         return () => {
             cancelAnimationFrame(raf);
-            ro.disconnect();
+            sizes.disconnect();
+            views.disconnect();
+            document.removeEventListener('visibilitychange', sync);
             removeEventListener('pointermove', onMove);
         };
-    }, []);
-    return <canvas ref={canvasRef} className={className} aria-hidden="true"/>;
+    }, [palette, from, to, fromSmall, toSmall]);
+    return <canvas ref={canvasRef} className={`pointer-events-none absolute inset-0 h-full w-full ${className}`} aria-hidden="true"/>;
 };
 export default LiquidRibbon;

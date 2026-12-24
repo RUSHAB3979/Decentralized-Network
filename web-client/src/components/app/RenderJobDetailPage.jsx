@@ -30,7 +30,7 @@ const frameStatusStyle = (status) => ({
   running: 'text-violet-300',
   failed: 'text-red-300',
   queued: 'text-cyan-300',
-  cancelled: 'text-slate-500',
+  cancelled: 'text-slate-400',
 }[status] ?? 'text-amber-300');
 
 const renderSeconds = (value) => {
@@ -116,7 +116,7 @@ export default function RenderJobDetailPage({ jobId, onNavigate }) {
     return (
       <div className="mx-auto flex min-h-[calc(100vh-72px)] max-w-5xl flex-col items-center justify-center px-6 text-center">
         <LoaderCircle className="h-7 w-7 animate-spin text-cyan-300" />
-        <p className="mt-4 text-xs text-slate-500">Loading render job…</p>
+        <p className="mt-4 text-sm text-slate-400">Loading render job…</p>
       </div>
     );
   }
@@ -124,91 +124,91 @@ export default function RenderJobDetailPage({ jobId, onNavigate }) {
   if (!job) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-10 sm:px-7">
-        <button type="button" onClick={() => onNavigate('/app/render/jobs')} className="flex items-center gap-2 text-[11px] text-slate-500 hover:text-white"><ArrowLeft className="h-3.5 w-3.5" /> Render jobs</button>
-        <div className="mt-8 rounded-xl border border-red-300/20 bg-red-300/[0.04] p-6 text-red-100/70"><TriangleAlert className="h-5 w-5 text-red-300" /><h1 className="mt-4 text-lg font-medium">Render job unavailable</h1><p className="mt-2 text-sm leading-6">{error}</p><button type="button" onClick={() => setRefreshKey((value) => value + 1)} className="mt-5 inline-flex items-center gap-2 rounded-lg border border-red-200/20 px-4 py-2.5 text-xs"><RefreshCw className="h-3.5 w-3.5" /> Retry</button></div>
+        <button type="button" onClick={() => onNavigate('/app/render/jobs')} className="flex items-center gap-2 text-sm text-slate-400 hover:text-white"><ArrowLeft className="h-3.5 w-3.5" /> Render jobs</button>
+        <div className="mt-8 rounded-xl border border-red-300/20 bg-red-300/[0.04] p-6 text-red-200"><TriangleAlert className="h-5 w-5 text-red-300" /><h1 className="mt-4 text-lg font-medium">Render job unavailable</h1><p className="mt-2 text-sm leading-6">{error}</p><button type="button" onClick={() => setRefreshKey((value) => value + 1)} className="mt-5 inline-flex items-center gap-2 rounded-lg border border-red-200/20 px-4 py-2.5 text-sm"><RefreshCw className="h-3.5 w-3.5" /> Retry</button></div>
       </div>
     );
   }
 
   return (
     <div className="mx-auto max-w-[1180px] px-4 py-7 sm:px-7 lg:px-9 lg:py-10">
-      <button type="button" onClick={() => onNavigate('/app/render/jobs')} className="flex items-center gap-2 text-[11px] font-medium text-slate-500 hover:text-white"><ArrowLeft className="h-3.5 w-3.5" /> All render jobs</button>
+      <button type="button" onClick={() => onNavigate('/app/render/jobs')} className="flex items-center gap-2 text-sm font-medium text-slate-400 hover:text-white"><ArrowLeft className="h-3.5 w-3.5" /> All render jobs</button>
 
-      <section className="mt-6 rounded-2xl border border-white/[0.07] bg-[#0c0e16] p-6 sm:p-8">
+      <section className="mt-6 rounded-2xl border border-white/12 bg-ink-900 p-6 sm:p-8">
         <div className="flex flex-wrap items-start justify-between gap-5">
           <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-3"><RenderStatusBadge status={job.status} />{!terminal && <span className="font-mono text-[8px] uppercase tracking-[0.16em] text-slate-700">Refreshing every {RENDER_POLL_INTERVAL_MS / 1000}s</span>}</div>
+            <div className="flex flex-wrap items-center gap-3"><RenderStatusBadge status={job.status} />{!terminal && <span className="text-[13px] font-medium text-slate-400">Refreshing every {RENDER_POLL_INTERVAL_MS / 1000}s</span>}</div>
             <h1 className="mt-4 break-all font-mono text-lg text-slate-100 sm:text-2xl">{job.job_id}</h1>
             <p className="mt-3 text-sm leading-6 text-slate-400">{renderStatusMessage(job)}</p>
           </div>
           <div className="flex flex-wrap gap-3">
-            <button type="button" onClick={() => setRefreshKey((value) => value + 1)} className="inline-flex items-center gap-2 rounded-lg border border-white/[0.09] px-4 py-2.5 text-[11px] text-slate-400 hover:text-white"><RefreshCw className="h-3.5 w-3.5" /> Refresh</button>
-            {!terminal && <button type="button" disabled={cancelling} onClick={cancel} className="inline-flex items-center gap-2 rounded-lg border border-red-300/20 bg-red-300/[0.04] px-4 py-2.5 text-[11px] text-red-200/80 hover:text-red-100 disabled:opacity-50">{cancelling ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3.5 w-3.5" />}{cancelling ? 'Cancelling…' : 'Cancel job'}</button>}
+            <button type="button" onClick={() => setRefreshKey((value) => value + 1)} className="inline-flex items-center gap-2 rounded-lg border border-white/12 px-4 py-2.5 text-sm text-slate-400 hover:text-white"><RefreshCw className="h-3.5 w-3.5" /> Refresh</button>
+            {!terminal && <button type="button" disabled={cancelling} onClick={cancel} className="inline-flex items-center gap-2 rounded-lg border border-red-300/20 bg-red-300/[0.04] px-4 py-2.5 text-sm text-red-200 hover:text-red-100 disabled:opacity-50">{cancelling ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3.5 w-3.5" />}{cancelling ? 'Cancelling…' : 'Cancel job'}</button>}
           </div>
         </div>
 
-        {error && <div className="mt-5 flex items-start gap-3 rounded-lg border border-red-300/20 bg-red-300/[0.04] p-4 text-[11px] leading-5 text-red-100/70"><TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-300" />{error}</div>}
+        {error && <div className="mt-5 flex items-start gap-3 rounded-lg border border-red-300/20 bg-red-300/[0.04] p-4 text-sm leading-5 text-red-200"><TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-red-300" />{error}</div>}
 
-        <div className="mt-7 grid gap-px overflow-hidden rounded-xl border border-white/[0.06] bg-white/[0.06] sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-7 grid gap-px overflow-hidden rounded-xl border border-white/12 bg-white/[0.06] sm:grid-cols-2 lg:grid-cols-4">
           {[
             ['Frame progress', frameProgressText(job)],
             ['Configuration', `Blender ${job.blender_version} · ${job.engine}`],
             ['Output', `${job.output_format?.toUpperCase()} · frames ${job.frame_start}–${job.frame_end}`],
             ['Submitted', formatRenderDate(job.created_at)],
-          ].map(([label, value]) => <div key={label} className="bg-[#0a0c12] p-5"><p className="font-mono text-[8px] uppercase tracking-[0.18em] text-slate-700">{label}</p><p className="mt-2 text-xs leading-5 text-slate-300">{value}</p></div>)}
+          ].map(([label, value]) => <div key={label} className="bg-ink-950 p-5"><p className="text-[13px] font-medium text-slate-400">{label}</p><p className="mt-2 text-sm leading-5 text-slate-300">{value}</p></div>)}
         </div>
       </section>
 
       <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1fr)_300px]">
-        <section className="overflow-hidden rounded-xl border border-white/[0.07] bg-white/[0.018]">
-          <div className="border-b border-white/[0.06] p-5 sm:flex sm:items-end sm:justify-between sm:gap-4">
-            <div><h2 className="text-sm font-medium text-slate-200">Frames</h2><p className="mt-1 text-[11px] text-slate-600">Each row is independently claimed, rendered, and retried.</p></div>
-            <p className="mt-3 font-mono text-[9px] text-slate-600 sm:mt-0">{job.frames?.length ?? 0} frame records</p>
+        <section className="overflow-hidden rounded-xl border border-white/12 bg-ink-900">
+          <div className="border-b border-white/12 p-5 sm:flex sm:items-end sm:justify-between sm:gap-4">
+            <div><h2 className="text-sm font-medium text-slate-200">Frames</h2><p className="mt-1 text-sm text-slate-400">Each row is independently claimed, rendered, and retried.</p></div>
+            <p className="mt-3 font-mono text-[13px] text-slate-400 sm:mt-0">{job.frames?.length ?? 0} frame records</p>
           </div>
 
           {job.frames?.length ? (
-            <div className="divide-y divide-white/[0.05]">
+            <div className="divide-y divide-white/12">
               {job.frames.map((frame) => {
                 const artifact = artifactsByFrame.get(frame.frame_number);
                 return (
                   <article key={frame.frame_number} className="grid gap-4 p-5 sm:grid-cols-[90px_minmax(0,1fr)_auto] sm:items-center">
-                    <div><p className="font-mono text-[8px] uppercase tracking-[0.17em] text-slate-700">Frame</p><p className="mt-1 font-mono text-base text-slate-200">{frame.frame_number}</p></div>
+                    <div><p className="text-[13px] font-medium text-slate-400">Frame</p><p className="mt-1 font-mono text-base text-slate-200">{frame.frame_number}</p></div>
                     <div>
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                        <span className={`font-mono text-[9px] uppercase tracking-[0.16em] ${frameStatusStyle(frame.status)}`}>{renderStatusLabel(frame.status)}</span>
-                        <span className="text-[10px] text-slate-600">Attempts: {frame.attempts}</span>
-                        <span className="text-[10px] text-slate-600">Render time: {renderSeconds(frame.render_seconds)}</span>
+                        <span className={`text-[13px] font-medium ${frameStatusStyle(frame.status)}`}>{renderStatusLabel(frame.status)}</span>
+                        <span className="text-[13px] text-slate-400">Attempts: {frame.attempts}</span>
+                        <span className="text-[13px] text-slate-400">Render time: {renderSeconds(frame.render_seconds)}</span>
                       </div>
-                      {frame.error_code && <p className="mt-2 font-mono text-[9px] text-red-300/70">{frame.error_code}</p>}
-                      {frame.completed_at && <p className="mt-2 text-[9px] text-slate-700">Completed {formatRenderDate(frame.completed_at)}</p>}
+                      {frame.error_code && <p className="mt-2 font-mono text-[13px] text-red-200">{frame.error_code}</p>}
+                      {frame.completed_at && <p className="mt-2 text-[13px] text-slate-400">Completed {formatRenderDate(frame.completed_at)}</p>}
                     </div>
-                    {artifact ? <a href={artifact.url} target="_blank" rel="noreferrer" download className="inline-flex items-center justify-center gap-2 rounded-lg border border-cyan-300/15 bg-cyan-300/[0.03] px-3 py-2.5 text-[10px] text-cyan-200 hover:bg-cyan-300/[0.06]"><Download className="h-3.5 w-3.5" /> Download · {formatBytes(artifact.bytes)}</a> : <span className="font-mono text-[8px] uppercase tracking-[0.14em] text-slate-800">No artifact yet</span>}
+                    {artifact ? <a href={artifact.url} target="_blank" rel="noreferrer" download className="inline-flex items-center justify-center gap-2 rounded-lg border border-cyan-300/15 bg-cyan-300/[0.03] px-3 py-2.5 text-[13px] text-cyan-200 hover:bg-cyan-300/[0.06]"><Download className="h-3.5 w-3.5" /> Download · {formatBytes(artifact.bytes)}</a> : <span className="text-[13px] font-medium text-slate-500">No artifact yet</span>}
                   </article>
                 );
               })}
             </div>
           ) : (
-            <div className="flex min-h-52 flex-col items-center justify-center p-8 text-center"><Clock3 className="h-6 w-6 text-slate-800" /><p className="mt-4 text-xs text-slate-500">{job.status === 'awaiting_upload' ? 'Frames are created only after the upload is confirmed.' : 'No frame records are available yet.'}</p></div>
+            <div className="flex min-h-52 flex-col items-center justify-center p-8 text-center"><Clock3 className="h-6 w-6 text-slate-500" /><p className="mt-4 text-sm text-slate-400">{job.status === 'awaiting_upload' ? 'Frames are created only after the upload is confirmed.' : 'No frame records are available yet.'}</p></div>
           )}
         </section>
 
         <aside className="space-y-4">
-          <section className="rounded-xl border border-white/[0.07] bg-white/[0.018] p-5">
+          <section className="rounded-xl border border-white/12 bg-ink-900 p-5">
             <FileArchive className="h-5 w-5 text-cyan-300" />
             <h2 className="mt-4 text-sm font-medium text-slate-200">Job details</h2>
-            <dl className="mt-4 space-y-3 text-[11px]">
-              <div className="flex justify-between gap-4"><dt className="text-slate-600">Source size</dt><dd className="font-mono text-slate-300">{formatBytes(job.source_bytes)}</dd></div>
-              <div className="flex justify-between gap-4"><dt className="text-slate-600">Spending limit</dt><dd className="font-mono text-slate-300">${Number(job.spending_limit_usd).toFixed(2)}</dd></div>
-              <div className="flex justify-between gap-4"><dt className="text-slate-600">Uploaded</dt><dd className="text-right text-slate-300">{formatRenderDate(job.uploaded_at)}</dd></div>
+            <dl className="mt-4 space-y-3 text-sm">
+              <div className="flex justify-between gap-4"><dt className="text-slate-400">Source size</dt><dd className="font-mono text-slate-300">{formatBytes(job.source_bytes)}</dd></div>
+              <div className="flex justify-between gap-4"><dt className="text-slate-400">Spending limit</dt><dd className="font-mono text-slate-300">${Number(job.spending_limit_usd).toFixed(2)}</dd></div>
+              <div className="flex justify-between gap-4"><dt className="text-slate-400">Uploaded</dt><dd className="text-right text-slate-300">{formatRenderDate(job.uploaded_at)}</dd></div>
             </dl>
           </section>
 
-          <section className="rounded-xl border border-white/[0.07] bg-white/[0.018] p-5">
+          <section className="rounded-xl border border-white/12 bg-ink-900 p-5">
             <Download className="h-5 w-5 text-emerald-300" />
             <h2 className="mt-4 text-sm font-medium text-slate-200">Artifacts</h2>
-            <p className="mt-2 text-[11px] leading-5 text-slate-600">{artifacts.length ? `${artifacts.length} completed frame ${artifacts.length === 1 ? 'artifact' : 'artifacts'} available.` : 'Downloads appear beside completed frames.'}</p>
-            {artifactExpiry && <p className="mt-3 text-[9px] leading-4 text-slate-700">Current signed links expire {formatRenderDate(artifactExpiry)}. Refresh to request new links.</p>}
-            {artifactError && <p className="mt-3 rounded-lg border border-amber-300/15 bg-amber-300/[0.04] p-3 text-[10px] leading-5 text-amber-100/60">Artifact links could not be refreshed: {artifactError}</p>}
+            <p className="mt-2 text-sm leading-5 text-slate-400">{artifacts.length ? `${artifacts.length} completed frame ${artifacts.length === 1 ? 'artifact' : 'artifacts'} available.` : 'Downloads appear beside completed frames.'}</p>
+            {artifactExpiry && <p className="mt-3 text-[13px] leading-4 text-slate-400">Current signed links expire {formatRenderDate(artifactExpiry)}. Refresh to request new links.</p>}
+            {artifactError && <p className="mt-3 rounded-lg border border-amber-300/15 bg-amber-300/[0.04] p-3 text-[13px] leading-5 text-amber-200">Artifact links could not be refreshed: {artifactError}</p>}
           </section>
         </aside>
       </div>

@@ -1,76 +1,37 @@
 import React, { useState } from 'react';
-import Reveal from './fx/Reveal';
+// Example data. The daily figure is always 24 x the hourly rate, so the two
+// sides of the toggle can never disagree with each other.
 const ROWS = [
-    { id: 'RTX 3060 · 12GB', meta: 'Blender · SDXL', play: '$0.12/hr', host: '$9.20/day' },
-    { id: 'RTX 4070 Ti · 16GB', meta: 'Cycles · Video AI', play: '$0.24/hr', host: '$18.40/day', hot: true },
-    { id: 'RTX 4090 · 24GB', meta: 'LLMs · 4K render', play: '$0.46/hr', host: '$36.90/day' },
+    { gpu: 'RTX 3060', vram: 12, fit: 'Blender, SDXL', rate: 0.12 },
+    { gpu: 'RTX 4070 Ti', vram: 16, fit: 'Cycles, video AI', rate: 0.24 },
+    { gpu: 'RTX 4090', vram: 24, fit: 'LLMs, 4K render', rate: 0.46 },
 ];
+const MAX_RATE = Math.max(...ROWS.map((row) => row.rate));
+const MODES = [['rent', 'Rent a GPU'], ['share', 'Share a GPU']];
 const Marketplace = () => {
-    const [mode, setMode] = useState('play');
-    return (<section id="marketplace" className="relative">
-      <div className="hr-fade absolute inset-x-0 top-0"/>
-      <div className="mx-auto max-w-7xl px-6 py-32 sm:px-10">
-        <div className="grid gap-16 lg:grid-cols-[1fr_1.05fr] lg:items-center">
-          <Reveal>
-            <p className="eyebrow"><span className="eyebrow-accent"/>Marketplace</p>
-            <h2 className="serif-display mt-6 text-[clamp(2.2rem,5vw,4rem)] leading-[1.02] text-slate-50">
-              A spot market
-              <br />
-              for <em className="serif-italic text-iridescent">silicon.</em>
-            </h2>
-            <p className="mt-6 max-w-md text-[17px] leading-[1.75] text-slate-400">
-              Illustrative compute capacity by workload and region. Listings below are examples, not real GPU offers.
-            </p>
-
-            <div className="mt-10 inline-flex rounded-full border border-white/10 bg-white/[0.02] p-1">
-              {['play', 'host'].map((m) => (<button key={m} onClick={() => setMode(m)} data-mag className={`rounded-full px-6 py-2.5 text-[12.5px] font-semibold uppercase tracking-[0.14em] transition-all ${mode === m ? 'bg-slate-100 text-[#03040c]' : 'text-slate-500 hover:text-slate-200'}`}>
-                  {m === 'play' ? 'Rent compute' : 'Provide a GPU'}
-                </button>))}
-            </div>
-
-            <div className="mt-10 border-l border-cyan-400/40 pl-6">
-              <p className="eyebrow !text-[10px]">{mode === 'play' ? 'Preview price' : 'Preview earning model'}</p>
-              <p className="num-mono-huge mt-2 text-4xl text-slate-50">
-                {mode === 'play' ? '$0.12/hr' : 'Usage based'}
-              </p>
-            </div>
-          </Reveal>
-
-          <Reveal delay={140}>
-            <div className="glass-hairline overflow-hidden">
-              <div className="flex items-center justify-between border-b border-white/[0.06] px-7 py-4">
-                <span className="font-mono text-[10.5px] uppercase tracking-[0.3em] text-slate-500">
-                  Capacity board — preview
-                </span>
-                <span className="flex items-center gap-2 font-mono text-[10.5px] text-emerald-400">
-                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400"/>
-                  MOCK DATA
-                </span>
-              </div>
-              {ROWS.map((r, i) => (<div key={r.id} className={`flex items-center justify-between px-7 py-6 transition-colors hover:bg-white/[0.03] ${i < ROWS.length - 1 ? 'border-b border-white/[0.05]' : ''}`}>
-                  <div>
-                    <div className="flex items-center gap-3">
-                      <p className="font-medium tracking-tight text-slate-100">{r.id}</p>
-                      {r.hot && (<span className="rounded-full border border-fuchsia-400/30 bg-fuchsia-400/10 px-2 py-0.5 font-mono text-[9px] uppercase tracking-[0.2em] text-fuchsia-300">
-                          Example
-                        </span>)}
-                    </div>
-                    <p className="mt-1.5 font-mono text-[10.5px] uppercase tracking-[0.22em] text-slate-500">
-                      {r.meta}
-                    </p>
-                  </div>
-                  <div className="text-right">
-                    <p className="font-mono text-[9.5px] uppercase tracking-[0.28em] text-slate-600">
-                      {mode === 'play' ? 'you pay' : 'you earn'}
-                    </p>
-                    <p className="num-mono-huge mt-1.5 text-xl text-cyan-200">
-                      {mode === 'play' ? r.play : r.host}
-                    </p>
-                  </div>
-                </div>))}
-            </div>
-          </Reveal>
+    const [mode, setMode] = useState('rent');
+    const rent = mode === 'rent';
+    return (<section id="marketplace" className="scroll-mt-16 bg-ink-950">
+      <div className="shell grid gap-10 py-[clamp(3.5rem,7vw,6rem)] lg:grid-cols-[minmax(0,1fr)_minmax(0,1.5fr)] lg:items-center lg:gap-16">
+        <div>
+          <h2 className="display text-[clamp(1.8rem,3.6vw,2.9rem)]">What it could cost</h2>
+          <p className="mt-5 max-w-md text-lg leading-relaxed text-slate-300">
+            {rent ? 'Pay by the hour for the card that fits the job.' : 'What a customer would pay if your card were rented for a full 24 hours, before any fees.'}
+          </p>
+          <div className="mt-8 inline-flex rounded-full bg-ink-800 p-1" role="group" aria-label="Price view">
+            {MODES.map(([id, label]) => (<button key={id} type="button" aria-pressed={mode === id} onClick={() => setMode(id)} className={`min-h-11 rounded-full px-5 text-[15px] font-semibold transition-colors ${mode === id ? 'bg-white text-ink-950' : 'text-slate-300 hover:text-white'}`}>{label}</button>))}
+          </div>
+          <p className="mt-6 text-[15px] text-slate-400">Example prices, not real offers.</p>
         </div>
+        <ul className="grid gap-8">
+          {ROWS.map((row) => (<li key={row.gpu}>
+              <div className="flex items-end justify-between gap-4">
+                <div><p className="text-xl font-bold">{row.gpu}</p><p className="mt-0.5 text-[15px] text-slate-400">{row.vram} GB, good for {row.fit}</p></div>
+                <p className="font-display text-2xl font-semibold tabular-nums whitespace-nowrap sm:text-3xl">${rent ? row.rate.toFixed(2) : (row.rate * 24).toFixed(2)}<span className="ml-1 font-sans text-[15px] font-medium text-slate-400">{rent ? '/hour' : '/day'}</span></p>
+              </div>
+              <div className="mt-3 h-4 rounded-full bg-ink-850"><div className={`h-full rounded-full transition-colors ${rent ? 'bg-cobalt-400' : 'bg-coral-500'}`} style={{ width: `${(row.rate / MAX_RATE) * 100}%` }}/></div>
+            </li>))}
+        </ul>
       </div>
     </section>);
 };

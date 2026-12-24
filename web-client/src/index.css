@@ -9,8 +9,33 @@
 
 /* Was `theme.extend.fontFamily` in tailwind.config.js */
 @theme {
-  --font-sans: 'Inter', system-ui, sans-serif;
-  --font-mono: 'JetBrains Mono', monospace;
+  --font-sans: 'Space Grotesk', system-ui, sans-serif;
+  --font-display: 'Unbounded', 'Space Grotesk', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+
+  /* Brand: cobalt sky, ink night, ice moon, one coral accent for actions. */
+  --color-ink-950: #070a20;
+  --color-ink-900: #0c1130;
+  --color-ink-850: #121840;
+  --color-ink-800: #1a2152;
+  --color-cobalt-600: #1f30d6;
+  --color-cobalt-500: #2b3ff2;
+  --color-cobalt-400: #6373ff;
+  --color-cobalt-300: #a3adff;
+  --color-ice: #e6eaff;
+  --color-coral-400: #ff9177;
+  --color-coral-500: #ff7552;
+
+  /* Slate retuned to the ink background. 400 and 500 both clear WCAG AA (4.5:1)
+     on ink-900, so secondary text stays readable. */
+  --color-slate-100: #eef0ff;
+  --color-slate-200: #dde1fa;
+  --color-slate-300: #c5cbed;
+  --color-slate-400: #a9b1da;
+  --color-slate-500: #8c95c6;
+  --color-slate-600: #5f689e;
+  --color-slate-700: #3c4579;
+  --color-slate-800: #262e5c;
 }
 
 @layer base {
@@ -20,8 +45,8 @@
 
   body {
     @apply text-slate-100 overflow-x-hidden;
-    background: #03040c;
-    font-family: 'Space Grotesk', system-ui, sans-serif;
+    background: var(--color-ink-950);
+    font-family: var(--font-sans);
   }
 
   /* v4 Preflight dropped the `cursor: pointer` that v3 gave buttons. */
@@ -39,7 +64,7 @@
 
   select option,
   select optgroup {
-    background-color: #0b0d14;
+    background-color: var(--color-ink-900);
     color: #e2e8f0;
   }
 
@@ -63,89 +88,28 @@
   *::-webkit-scrollbar-thumb:hover { background: rgb(71 85 105); }
 
   ::selection {
-    background: rgba(103, 232, 249, 0.28);
+    background: rgba(255, 117, 82, 0.4);
     color: #fff;
   }
 
   *:focus-visible {
-    outline: 2px solid rgba(165, 180, 252, 0.75);
+    outline: 2px solid var(--color-coral-500);
     outline-offset: 3px;
     border-radius: 4px;
   }
 }
 
 @layer components {
-  /* Serif display voice */
-  .serif-display {
-    font-family: 'Instrument Serif', Georgia, serif;
-    font-weight: 400;
-    letter-spacing: -0.02em;
+  .display {
+    font-family: var(--font-display);
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    line-height: 1.1;
+    text-wrap: balance;
   }
 
-  .serif-italic {
-    font-family: 'Instrument Serif', Georgia, serif;
-    font-style: italic;
-    letter-spacing: 0;
-  }
-
-  .eyebrow {
-    font-family: 'JetBrains Mono', monospace;
-    @apply text-[11px] uppercase tracking-[0.34em] text-slate-500;
-  }
-
-  .eyebrow-accent {
-    @apply inline-block h-px w-10 bg-linear-to-r from-cyan-400/70 to-transparent align-middle mr-4;
-  }
-
-  .text-iridescent {
-    background-image: linear-gradient(
-      112deg,
-      #e2e8f0 0%,
-      #c4b5fd 28%,
-      #7dd3fc 55%,
-      #f0abfc 78%,
-      #a5f3fc 100%
-    );
-    background-size: 200% 100%;
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-    animation: iridescent-pan 9s ease-in-out infinite;
-  }
-
-  .hr-fade {
-    height: 1px;
-    background: linear-gradient(90deg, transparent, rgba(148, 163, 184, 0.22), transparent);
-  }
-
-  .glass-hairline {
-    @apply border border-white/[0.07] bg-white/[0.02] backdrop-blur-md rounded-2xl;
-  }
-
-  .btn-liquid {
-    position: relative;
-    @apply inline-flex items-center gap-2.5 rounded-full px-8 py-4 text-[13px] font-semibold uppercase tracking-[0.12em] text-[#03040c] transition-transform active:scale-[0.97];
-    background: linear-gradient(112deg, #a5b4fc, #67e8f9 55%, #f0abfc);
-    box-shadow: 0 6px 30px rgba(103, 232, 249, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.4);
-  }
-
-  .btn-liquid:hover {
-    background: linear-gradient(112deg, #c4b5fd, #7dd3fc 55%, #f9a8d4);
-    box-shadow: 0 10px 44px rgba(103, 232, 249, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.5);
-  }
-
-  .btn-quiet {
-    @apply inline-flex items-center gap-2.5 rounded-full px-8 py-4 text-[13px] font-semibold uppercase tracking-[0.12em] text-slate-200 border border-white/15 bg-white/[0.03] backdrop-blur-sm transition-all hover:border-white/30 hover:bg-white/[0.06] active:scale-[0.97];
-  }
-
-  .num-mono-huge {
-    font-family: 'JetBrains Mono', monospace;
-    @apply font-semibold;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .auth-social {
-    @apply flex items-center justify-center gap-2.5 rounded-xl border border-white/[0.09] bg-white/[0.025] py-3 text-xs font-medium text-slate-300 transition-all hover:border-white/[0.18] hover:bg-white/[0.055] hover:text-white active:scale-[0.98];
+  .shell {
+    @apply mx-auto w-full max-w-[1240px] px-5 sm:px-8;
   }
 
   /* `label` is inline by default, and inline boxes drop vertical margins — which
@@ -156,15 +120,15 @@
   }
 
   .auth-field > span {
-    @apply mb-2 block text-[10px] font-medium uppercase tracking-[0.17em] text-slate-500;
+    @apply mb-2 block text-sm font-medium text-slate-300;
   }
 
   .auth-field > div {
-    @apply flex items-center gap-3 rounded-xl border border-white/[0.09] bg-black/20 px-4 text-slate-500 transition-all focus-within:border-indigo-300/40 focus-within:bg-indigo-300/[0.025] focus-within:text-indigo-300;
+    @apply flex items-center gap-3 rounded-xl border border-white/15 bg-ink-950 px-4 text-slate-400 transition-colors focus-within:border-coral-500;
   }
 
   .auth-field input {
-    @apply min-w-0 flex-1 bg-transparent py-3.5 text-sm text-slate-100 outline-hidden placeholder:text-slate-700;
+    @apply min-w-0 flex-1 bg-transparent py-3.5 text-base text-slate-100 outline-hidden placeholder:text-slate-500;
   }
 
   .app-field {
@@ -172,76 +136,40 @@
   }
 
   .app-field > span {
-    @apply mb-2 block font-mono text-[8px] uppercase tracking-[0.2em] text-slate-600;
+    @apply mb-2 block text-[13px] font-medium text-slate-300;
   }
 
   .app-field input,
   .app-field select {
-    @apply h-11 w-full rounded-lg border border-white/[0.08] bg-black/20 px-3 text-xs text-slate-300 outline-hidden transition-colors focus:border-indigo-300/35;
+    @apply h-11 w-full rounded-lg border border-white/15 bg-ink-950 px-3 text-sm text-slate-200 outline-hidden transition-colors focus:border-coral-500;
   }
 
 }
 
-@keyframes iridescent-pan {
-  0%, 100% { background-position: 0% 50%; }
-  50% { background-position: 100% 50%; }
+@utility btn {
+  @apply inline-flex min-h-12 items-center justify-center gap-2.5 rounded-full px-6 text-[15px] font-semibold transition-colors active:scale-[0.98];
 }
 
-@keyframes pan-slow {
-  from { background-position: 0 0; }
-  to { background-position: 64px 64px; }
+@utility btn-coral {
+  @apply btn bg-coral-500 text-ink-950 hover:bg-coral-400;
 }
 
-@keyframes float-y {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-10px); }
+@utility btn-line {
+  @apply btn border-2 border-current hover:bg-white/10;
 }
 
-@keyframes breathe {
-  0%, 100% { opacity: 0.4; }
-  50% { opacity: 0.9; }
-}
+/* Orbit scene. Only transforms and dash offsets move: both are cheap, and all of
+   it stops for people who ask for reduced motion. */
+@keyframes orbit-spin { to { transform: rotate(360deg); } }
+@keyframes orbit-bob { 50% { transform: translateY(-9px); } }
+@keyframes orbit-flow { to { stroke-dashoffset: -56; } }
 
-@keyframes marquee-x {
-  from { transform: translateX(0); }
-  to { transform: translateX(-50%); }
-}
+.orbit-fan { animation: orbit-spin 2.6s linear infinite; }
+.orbit-bob { animation: orbit-bob 7s ease-in-out infinite; }
+.orbit-bob-late { animation: orbit-bob 8.5s ease-in-out -3s infinite; }
+.orbit-flow { animation: orbit-flow 2.4s linear infinite; }
 
-/* v4 registers custom utilities with `@utility`, not `@layer utilities`,
-   so these stay on-demand and keep working with variants. */
-@utility bg-grid-blueprint {
-  background-image:
-    linear-gradient(rgba(103, 232, 249, 0.028) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(103, 232, 249, 0.028) 1px, transparent 1px);
-  background-size: 64px 64px;
-}
-
-@utility mask-fade-y {
-  mask-image: linear-gradient(to bottom, transparent, black 12%, black 88%, transparent);
-}
-
-@utility mask-fade-edges-x {
-  mask-image: linear-gradient(to right, transparent, black 10%, black 90%, transparent);
-}
-
-@utility animate-float-y {
-  animation: float-y 6s ease-in-out infinite;
-}
-
-@utility animate-marquee-x {
-  animation: marquee-x 36s linear infinite;
-}
-
-@utility animate-breathe {
-  animation: breathe 5s ease-in-out infinite;
-}
-
-/* Cursor: only hid on fine pointers when glow engine mounts */
-@media (pointer: fine) {
-  html.has-glow-cursor body,
-  html.has-glow-cursor a,
-  html.has-glow-cursor button,
-  html.has-glow-cursor [role='button'] {
-    cursor: none;
-  }
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .orbit-fan, .orbit-bob, .orbit-bob-late, .orbit-flow { animation: none; }
 }

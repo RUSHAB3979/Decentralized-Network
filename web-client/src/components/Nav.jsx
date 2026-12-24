@@ -1,45 +1,45 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowUpRight } from 'lucide-react';
+import { Menu, X } from 'lucide-react';
 import Logo from './Logo';
 const LINKS = [
-    ['Products', '#features'],
     ['How it works', '#how'],
-    ['Market', '#marketplace'],
-    ['Providers', '#/provider'],
+    ['What’s built', '#features'],
+    ['Example prices', '#marketplace'],
+    ['For GPU owners', '#/provider'],
 ];
 const consoleUrl = import.meta.env.BASE_URL + '#/app';
 const Nav = () => {
     const [scrolled, setScrolled] = useState(false);
+    const [open, setOpen] = useState(false);
     useEffect(() => {
-        const on = () => setScrolled(window.scrollY > 40);
+        const on = () => setScrolled(window.scrollY > 24);
+        const onKey = (event) => event.key === 'Escape' && setOpen(false);
         addEventListener('scroll', on, { passive: true });
+        addEventListener('keydown', onKey);
         on();
-        return () => removeEventListener('scroll', on);
+        return () => {
+            removeEventListener('scroll', on);
+            removeEventListener('keydown', onKey);
+        };
     }, []);
-    return (<header className={`fixed inset-x-0 top-0 z-[60] transition-all duration-500 ${scrolled ? 'bg-[#03040c]/70 backdrop-blur-xl border-b border-white/[0.06]' : 'bg-transparent'}`}>
-      <nav className="mx-auto flex h-[74px] max-w-7xl items-center justify-between px-6 sm:px-10">
-        <a href="#top" className="flex items-center gap-3" data-mag>
-          <Logo className="h-8 w-8"/>
-          <span className="flex flex-col leading-none">
-            <span className="font-semibold tracking-tight text-[15px]">GPUOrbit</span>
-            <span className="mt-1 font-mono text-[9px] uppercase tracking-[0.32em] text-slate-500">
-              P2P Compute
-            </span>
-          </span>
+    return (<header className={`fixed inset-x-0 top-0 z-[60] text-white transition-colors duration-300 ${scrolled || open ? 'bg-ink-950' : 'bg-transparent'}`}>
+      <nav aria-label="Main" className="shell flex h-[72px] items-center justify-between gap-6">
+        <a href="#top" className="flex items-center gap-3 text-lg font-bold tracking-tight">
+          <Logo className="h-9 w-9"/> GPUOrbit
         </a>
-
-        <div className="hidden md:flex items-center gap-9">
-          {LINKS.map(([l, href]) => (<a key={l} href={href} className="group relative text-[13px] font-medium tracking-wide text-slate-400 transition-colors hover:text-slate-100">
-              {l}
-              <span className="absolute -bottom-1.5 left-0 h-px w-0 bg-linear-to-r from-cyan-400 to-violet-400 transition-all duration-300 group-hover:w-full"/>
-            </a>))}
+        <div className="hidden items-center gap-8 lg:flex">
+          {LINKS.map(([label, href]) => (<a key={href} href={href} className="py-3 text-[15px] font-medium text-white/85 decoration-coral-500 decoration-2 underline-offset-8 hover:text-white hover:underline">{label}</a>))}
         </div>
-
-        <a href={consoleUrl} className="group inline-flex items-center gap-1.5 rounded-full border border-white/15 px-5 py-2.5 text-[12.5px] font-semibold tracking-wide text-slate-100 transition-all hover:border-white/30 hover:bg-white/[0.04]" data-mag>
-          Open console
-          <ArrowUpRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5"/>
-        </a>
+        <div className="flex items-center gap-2">
+          <a href={consoleUrl} className="btn !min-h-11 bg-white !px-5 text-ink-950 hover:bg-ice">Open console</a>
+          <button type="button" className="grid h-11 w-11 place-items-center rounded-full border-2 border-white/40 lg:hidden" aria-label={open ? 'Close menu' : 'Open menu'} aria-expanded={open} aria-controls="mobile-menu" onClick={() => setOpen((value) => !value)}>
+            {open ? <X className="h-5 w-5"/> : <Menu className="h-5 w-5"/>}
+          </button>
+        </div>
       </nav>
+      {open && (<div id="mobile-menu" className="shell grid pb-5 lg:hidden">
+          {LINKS.map(([label, href]) => (<a key={href} href={href} onClick={() => setOpen(false)} className="border-t border-white/15 py-4 text-lg font-medium">{label}</a>))}
+        </div>)}
     </header>);
 };
 export default Nav;
