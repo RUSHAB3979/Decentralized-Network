@@ -28,6 +28,7 @@ from orchestrator import inference
 from orchestrator import leases
 from orchestrator import ledger
 from orchestrator import limits
+from orchestrator import quotes
 from orchestrator import reliability
 from orchestrator import sessions
 from orchestrator import storage
@@ -108,6 +109,7 @@ from orchestrator.models import (
     SignupRequest,
     UsageSummary,
     UserView,
+    VideoFromFramesRequest,
 )
 
 load_dotenv()
@@ -177,7 +179,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="orchestrator", version=VERSION, lifespan=lifespan)
-for _feature in (sessions, leases, billing):
+for _feature in (sessions, leases, billing, quotes):
     app.include_router(_feature.router)
 
 # The browser UI runs on a separate development origin. Keep the default list
@@ -2284,6 +2286,7 @@ def _render_job_view(job_row: dict, counts: dict, frames: list | None = None) ->
         frame_end=job_row["frame_end"],
         output_format=job_row["output_format"],
         preset=job_row["preset"],
+        frames_job_id=job_row["frames_job_id"],
         frame_count=counts["total"] or (job_row["frame_end"] - job_row["frame_start"] + 1),
         frames_completed=counts["completed"],
         frames_failed=counts["failed"],
@@ -2314,7 +2317,7 @@ def _load_render_job(cur, job_id: str, user_id: str) -> dict:
         SELECT job_id, user_id, status, blender_version, engine,
                frame_start, frame_end, output_format, source_object_key,
                source_bytes, declared_source_bytes, spending_limit_usd, error_code,
-               created_at, uploaded_at, cancelled_at, preset
+               created_at, uploaded_at, cancelled_at, preset, frames_job_id
         FROM render_jobs
         WHERE job_id = %s AND user_id = %s
         """,
@@ -2366,6 +2369,80 @@ def create_media_job(req: MediaJobCreateRequest, authorization: str | None = Hea
     )
 
 
+# An hour for up to MAX_SOURCE_BYTES of frames needs about 5 Mbit/s.
+FRAME_LINK_TTL_S = 3600
+
+
+@app.post("/v1/render/jobs/{job_id}/video", response_model=RenderJobView, status_code=202)
+def create_video_from_frames(
+    job_id: str, req: VideoFromFramesRequest, authorization: str | None = Header(default=None)
+):
+    """Join a finished PNG render into one MP4.
+
+    There is nothing to upload, so the job is queued at once. Asking again for
+    the same speed returns the video that is waiting, running or done, because
+    a second one would be charged a second time. A failed one can be retried.
+    """
+    user = _authenticate_session(authorization)
+    _require_render_enabled(user)
+    _render_storage()
+    now = _now()
+    preset = f"join-{req.fps}"
+    try:
+        with db.connect() as conn, conn.cursor() as cur:
+            # Two clicks wait for each other here, so the second sees the first.
+            cur.execute("SELECT 1 FROM users WHERE user_id = %s FOR UPDATE", (user["user_id"],))
+            source = _load_render_job(cur, job_id, user["user_id"])
+            if source["output_format"] != "png" or source["engine"] == "ffmpeg":
+                raise HTTPException(status_code=409, detail="only a PNG render can be joined into a video")
+            # Every frame, not most of them: a gap would only show as a jump.
+            if _derive_job_status(source, _frame_counts(cur, job_id, now)) != "completed":
+                raise HTTPException(status_code=409, detail="wait until every frame of the render is finished")
+
+            cur.execute(
+                """
+                SELECT job_id FROM render_jobs WHERE frames_job_id = %s AND preset = %s AND user_id = %s
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (job_id, preset, user["user_id"]),
+            )
+            earlier = cur.fetchone()
+            if earlier:
+                made = _load_render_job(cur, earlier["job_id"], user["user_id"])
+                counts = _frame_counts(cur, made["job_id"], now)
+                if _derive_job_status(made, counts) not in ("failed", "cancelled"):
+                    return _render_job_view(made, counts)
+
+            cur.execute(
+                "SELECT COALESCE(SUM(output_bytes), 0)::bigint AS size FROM render_frames WHERE job_id = %s", (job_id,)
+            )
+            size = cur.fetchone()["size"]
+            if size > MAX_SOURCE_BYTES:
+                raise HTTPException(
+                    status_code=413, detail=f"the frames are {size} bytes together; the limit is {MAX_SOURCE_BYTES}"
+                )
+            _require_render_credit(cur, user["user_id"], req.spending_limit_usd)
+            video_id = uuid4().hex
+            cur.execute(
+                """
+                INSERT INTO render_jobs (job_id, user_id, status, blender_version, engine, frame_start, frame_end,
+                    output_format, source_object_key, source_bytes, spending_limit_usd, created_at, uploaded_at,
+                    preset, frames_job_id)
+                VALUES (%s, %s, 'queued', '', 'ffmpeg', 1, 1, 'mp4', %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (video_id, user["user_id"], source["source_object_key"], size, req.spending_limit_usd, now, now,
+                 preset, job_id),
+            )
+            cur.execute(
+                "INSERT INTO render_frames (frame_id, job_id, frame_number, created_at) VALUES (%s, %s, 1, %s)",
+                (uuid4().hex, video_id, now),
+            )
+            made = _load_render_job(cur, video_id, user["user_id"])
+            return _render_job_view(made, _frame_counts(cur, video_id, now))
+    except (db.NotConfigured, psycopg.Error, OSError) as exc:
+        raise _unavailable(exc) from exc
+
+
 def _require_render_credit(cur: psycopg.Cursor, user_id: str, limit_usd) -> None:
     """Refuse a job whose spending limit is more than the customer has left."""
     if not ledger.enforced():
@@ -2398,16 +2475,23 @@ def _create_job(
     try:
         with db.connect() as conn:
             with conn.cursor() as cur:
-                _require_render_credit(cur, user["user_id"], req.spending_limit_usd)
+                limit = req.spending_limit_usd
+                if req.quote_id:
+                    quote = quotes.take(
+                        cur, req.quote_id, user["user_id"], req.frame_end - req.frame_start + 1, now
+                    )
+                    most = quote["max_micros"] / 1_000_000
+                    limit = most if limit is None else min(limit, most)
+                _require_render_credit(cur, user["user_id"], limit)
                 cur.execute(
                     """
                     INSERT INTO render_jobs (
                         job_id, user_id, status, blender_version, engine,
                         frame_start, frame_end, output_format,
                         source_object_key, declared_source_bytes,
-                        spending_limit_usd, created_at, preset
+                        spending_limit_usd, created_at, preset, quote_id
                     ) VALUES (
-                        %s, %s, 'awaiting_upload', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                        %s, %s, 'awaiting_upload', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                     )
                     """,
                     (
@@ -2420,12 +2504,18 @@ def _create_job(
                         req.output_format,
                         key,
                         req.source_bytes,
-                        req.spending_limit_usd,
+                        limit,
                         now,
                         preset,
+                        req.quote_id,
                     ),
                 )
             conn.commit()
+    except psycopg.errors.UniqueViolation as exc:
+        # The only unique value a customer can repeat here is the quote.
+        raise HTTPException(
+            status_code=409, detail="that quote was already used; look for the job in your list"
+        ) from exc
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
         raise _unavailable(exc) from exc
 
@@ -2676,7 +2766,7 @@ def list_render_jobs(authorization: str | None = Header(default=None)):
                     SELECT j.job_id, j.status, j.blender_version, j.engine,
                            j.frame_start, j.frame_end, j.output_format,
                            j.source_bytes, j.spending_limit_usd, j.error_code,
-                           j.created_at, j.uploaded_at, j.preset,
+                           j.created_at, j.uploaded_at, j.preset, j.frames_job_id,
                            COUNT(f.frame_id) AS total,
                            COUNT(f.frame_id) FILTER (WHERE {_FRAME_STATUS_SQL} = 'completed') AS completed,
                            COUNT(f.frame_id) FILTER (WHERE {_FRAME_STATUS_SQL} = 'failed') AS failed,
@@ -2962,12 +3052,22 @@ def claim_render_frame(
 
                 cur.execute(
                     """
-                    SELECT blender_version, engine, output_format, source_object_key, preset
+                    SELECT blender_version, engine, output_format, source_object_key, preset, frames_job_id
                     FROM render_jobs WHERE job_id = %s
                     """,
                     (row["job_id"],),
                 )
                 job = cur.fetchone()
+                frame_keys = None
+                if job["frames_job_id"]:
+                    cur.execute(
+                        """
+                        SELECT output_object_key FROM render_frames
+                        WHERE job_id = %s AND status = 'completed' ORDER BY frame_number
+                        """,
+                        (job["frames_job_id"],),
+                    )
+                    frame_keys = [frame["output_object_key"] for frame in cur.fetchall()]
             conn.commit()
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
         raise _unavailable(exc) from exc
@@ -2980,6 +3080,11 @@ def claim_render_frame(
     # a late PUT would overwrite a good result with a stale one.
     url_ttl = max(60, int((row["lease_expires_at"] - now).total_seconds()))
 
+    # Reading is different. A long render has thousands of frames to fetch, and
+    # a link that died halfway would fail a healthy machine. These can only
+    # read pictures this machine was already given.
+    frame_urls = frame_keys and [bucket.presign_get(key, FRAME_LINK_TTL_S, now=now) for key in frame_keys]
+
     return RenderClaimResponse(
         frame=RenderFrameOffer(
             frame_id=row["frame_id"],
@@ -2989,7 +3094,8 @@ def claim_render_frame(
             engine=job["engine"],
             output_format=job["output_format"],
             preset=job["preset"],
-            source_url=bucket.presign_get(job["source_object_key"], url_ttl, now=now),
+            source_url=frame_urls[0] if frame_urls else bucket.presign_get(job["source_object_key"], url_ttl, now=now),
+            frame_urls=frame_urls,
             output_url=bucket.presign_put(output_key, url_ttl, now=now),
             lease_expires_at=row["lease_expires_at"],
             expires_in_s=(lease_until - now).total_seconds(),
@@ -3063,12 +3169,21 @@ def _settle_frame(cur: psycopg.Cursor, frame: dict, reported_seconds: float, now
     two frames finishing together cannot both spend the last of the limit.
     """
     cur.execute(
-        "SELECT user_id, spending_limit_usd FROM render_jobs WHERE job_id = %s FOR UPDATE", (frame["job_id"],)
+        """
+        SELECT j.user_id, j.spending_limit_usd, q.price_micros, q.price_per_units
+        FROM render_jobs j LEFT JOIN render_quotes q ON q.quote_id = j.quote_id
+        WHERE j.job_id = %s FOR UPDATE OF j
+        """,
+        (frame["job_id"],),
     )
     job = cur.fetchone()
     held_ms = max(0, int((now - frame["claimed_at"]).total_seconds() * 1000))
     gpu_ms = min(int(reported_seconds * 1000), held_ms)
-    rate = ledger.price(cur, "render", "gpu_ms")
+    if job["price_per_units"]:
+        # What the customer was quoted, even if the price has changed since.
+        rate = {"amount_micros": job["price_micros"], "per_units": job["price_per_units"]}
+    else:
+        rate = ledger.price(cur, "render", "gpu_ms")
     limit = job["spending_limit_usd"]
     exhausted = False
     if limit is not None:

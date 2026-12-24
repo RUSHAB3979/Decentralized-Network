@@ -34,6 +34,7 @@ export const VIDEO_PRESETS = {
 export const isVideo = (job) => job?.engine === 'ffmpeg';
 
 export function workloadText(job) {
+  if (job.frames_job_id) return `Frames to video, ${job.preset.replace('join-', '')} fps`;
   return isVideo(job) ? `Video to ${VIDEO_PRESETS[job.preset] ?? job.preset}` : `Blender ${job.blender_version} · ${job.engine}`;
 }
 
@@ -43,9 +44,9 @@ export function outputText(job) {
 
 export function frameProgressText(job) {
   if (isVideo(job)) {
-    if (job.frames_completed) return 'Converted';
+    if (job.frames_completed) return job.frames_job_id ? 'Joined' : 'Converted';
     if (job.frames_failed) return isTerminalRenderStatus(job.status) ? 'Failed' : 'Failed, trying again';
-    return job.frames_running ? 'Converting now' : 'Waiting';
+    return job.frames_running ? (job.frames_job_id ? 'Joining now' : 'Converting now') : 'Waiting';
   }
   const completed = job?.frames_completed ?? 0;
   const total = job?.frame_count ?? 0;
@@ -64,11 +65,16 @@ export function renderStatusMessage(job) {
   if (job?.status === 'awaiting_upload') return 'Waiting for the project file to finish uploading.';
   if (job?.status === 'queued') return 'Waiting for a free machine.';
   if (job?.status === 'running') return frameProgressText(job);
-  if (job?.status === 'completed') return isVideo(job) ? 'The converted video is ready to download.' : 'Every frame reached a completed state.';
+  if (job?.status === 'completed') return isVideo(job) ? 'The video is ready to download.' : 'Every frame reached a completed state.';
   if (job?.status === 'failed') return job.error_code ? `Failed: ${job.error_code}` : 'The job could not be completed.';
   if (job?.status === 'cancelled' && job.error_code === 'spending_limit_reached') return 'Stopped because it reached your spending limit.';
   if (job?.status === 'cancelled') return 'This job was cancelled. Frames already rendering may still finish.';
   return 'Render status is not available.';
+}
+
+export function formatMicros(micros) {
+  const dollars = Number(micros) / 1_000_000;
+  return dollars > 0 && dollars < 0.01 ? 'under $0.01' : `$${dollars.toFixed(2)}`;
 }
 
 export function formatRenderDate(value) {

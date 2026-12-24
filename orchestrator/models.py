@@ -625,9 +625,8 @@ class RenderJobCreateRequest(Strict):
     frame_start: int = Field(ge=0, le=1_048_574)
     frame_end: int = Field(ge=0, le=1_048_574)
 
-    # No mp4. Muxing frames into a video is a step that runs after every frame
-    # lands, and nothing performs it. Accepting the format and delivering
-    # stills would be the silent kind of wrong; rejecting it is the loud kind.
+    # No mp4. A video is a second job, made from the finished PNG frames by
+    # POST /v1/render/jobs/{id}/video.
     output_format: Literal["png", "exr"]
 
     # What the client says it is about to upload, used to refuse an obviously
@@ -636,6 +635,9 @@ class RenderJobCreateRequest(Strict):
 
     # The most this job may cost. _settle_frame stops the job when it is reached.
     spending_limit_usd: float | None = Field(default=None, ge=0, le=100_000)
+
+    # Locks the price and caps the limit at the quote's maximum. See quotes.py.
+    quote_id: str | None = Field(default=None, min_length=4, max_length=80)
 
     @field_validator("frame_end")
     @classmethod
@@ -660,6 +662,13 @@ class MediaJobCreateRequest(Strict):
 
     preset: Literal["mp4-1080p", "mp4-720p", "hevc-1080p"]
     source_bytes: int = Field(ge=1, le=MAX_SOURCE_BYTES)
+    spending_limit_usd: float | None = Field(default=None, ge=0, le=100_000)
+
+
+class VideoFromFramesRequest(Strict):
+    """Join the frames of a finished PNG render."""
+
+    fps: Literal[24, 25, 30, 60]
     spending_limit_usd: float | None = Field(default=None, ge=0, le=100_000)
 
 
@@ -708,6 +717,8 @@ class RenderJobView(BaseModel):
     output_format: str
     # Set for a video conversion, where engine is "ffmpeg".
     preset: str | None = None
+    # Set for a video made from another job's frames.
+    frames_job_id: str | None = None
     frame_count: int
     frames_completed: int
     frames_failed: int
@@ -768,6 +779,8 @@ class RenderFrameOffer(BaseModel):
     preset: str | None = None
 
     source_url: str
+    # Every frame in playing order, for a video made from a render.
+    frame_urls: list[str] | None = None
     output_url: str
 
     lease_expires_at: datetime

@@ -4,6 +4,7 @@ import {
   Clock3,
   Download,
   FileArchive,
+  Film,
   LoaderCircle,
   RefreshCw,
   Square,
@@ -11,6 +12,7 @@ import {
 } from 'lucide-react';
 import {
   cancelRenderJob,
+  createVideoFromFrames,
   getRenderArtifacts,
   getRenderJob,
   isTerminalRenderStatus,
@@ -20,6 +22,7 @@ import {
   formatBytes,
   formatRenderDate,
   frameProgressText,
+  isVideo,
   outputText,
   workloadText,
   RenderStatusBadge,
@@ -39,6 +42,38 @@ const renderSeconds = (value) => {
   const seconds = Number(value);
   return Number.isFinite(seconds) ? `${seconds.toFixed(1)}s` : '—';
 };
+
+function MakeVideo({ jobId, onNavigate }) {
+  const [fps, setFps] = useState('24');
+  const [limit, setLimit] = useState('1.00');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const make = async (event) => {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      const made = await createVideoFromFrames(jobId, { fps: Number(fps), spending_limit_usd: Number(limit) });
+      onNavigate(`/app/render/jobs/${made.job_id}`);
+    } catch (requestError) {
+      setError(requestError.message);
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form onSubmit={make} className="rounded-xl border border-white/12 bg-ink-900 p-5">
+      <Film className="h-5 w-5 text-violet-300" />
+      <h2 className="mt-4 text-sm font-medium text-slate-200">Make a video</h2>
+      <p className="mt-2 text-sm leading-5 text-slate-400">Joins these frames into one MP4 without sound, up to 4K.</p>
+      <label className="app-field mt-4"><span>Speed</span><select value={fps} onChange={(event) => setFps(event.target.value)}>{['24', '25', '30', '60'].map((value) => <option key={value} value={value}>{value} frames per second</option>)}</select></label>
+      <label className="app-field mt-4"><span>Spending limit, in dollars</span><input type="number" min="0.01" step="0.01" required value={limit} onChange={(event) => setLimit(event.target.value)} /></label>
+      <button type="submit" disabled={busy} className="mt-4 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-coral-500 px-4 py-2.5 text-sm font-semibold text-ink-950 hover:bg-coral-400 disabled:opacity-40">{busy && <LoaderCircle className="h-3.5 w-3.5 animate-spin" />} Make video</button>
+      {error && <p role="alert" className="mt-3 text-[13px] leading-5 text-red-200">{error}</p>}
+    </form>
+  );
+}
 
 export default function RenderJobDetailPage({ jobId, onNavigate }) {
   const [job, setJob] = useState(null);
@@ -164,8 +199,8 @@ export default function RenderJobDetailPage({ jobId, onNavigate }) {
       <div className="mt-5 grid gap-5 lg:grid-cols-[minmax(0,1fr)_300px]">
         <section className="overflow-hidden rounded-xl border border-white/12 bg-ink-900">
           <div className="border-b border-white/12 p-5 sm:flex sm:items-end sm:justify-between sm:gap-4">
-            <div><h2 className="text-sm font-medium text-slate-200">Frames</h2><p className="mt-1 text-sm text-slate-400">Each row is independently claimed, rendered, and retried.</p></div>
-            <p className="mt-3 font-mono text-[13px] text-slate-400 sm:mt-0">{job.frames?.length ?? 0} frame records</p>
+            <div><h2 className="text-sm font-medium text-slate-200">{isVideo(job) ? 'Video' : 'Frames'}</h2><p className="mt-1 text-sm text-slate-400">{isVideo(job) ? 'One machine makes the whole file.' : 'Each row is independently claimed, rendered, and retried.'}</p></div>
+            <p className="mt-3 font-mono text-[13px] text-slate-400 sm:mt-0">{!isVideo(job) && `${job.frames?.length ?? 0} frame records`}</p>
           </div>
 
           {job.frames?.length ? (
@@ -174,7 +209,7 @@ export default function RenderJobDetailPage({ jobId, onNavigate }) {
                 const artifact = artifactsByFrame.get(frame.frame_number);
                 return (
                   <article key={frame.frame_number} className="grid gap-4 p-5 sm:grid-cols-[90px_minmax(0,1fr)_auto] sm:items-center">
-                    <div><p className="text-[13px] font-medium text-slate-400">Frame</p><p className="mt-1 font-mono text-base text-slate-200">{frame.frame_number}</p></div>
+                    <div><p className="text-[13px] font-medium text-slate-400">{isVideo(job) ? 'File' : 'Frame'}</p><p className="mt-1 font-mono text-base text-slate-200">{frame.frame_number}</p></div>
                     <div>
                       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                         <span className={`text-[13px] font-medium ${frameStatusStyle(frame.status)}`}>{renderStatusLabel(frame.status)}</span>
@@ -195,6 +230,8 @@ export default function RenderJobDetailPage({ jobId, onNavigate }) {
         </section>
 
         <aside className="space-y-4">
+          {job.status === 'completed' && job.output_format === 'png' && <MakeVideo jobId={job.job_id} onNavigate={onNavigate} />}
+          {job.frames_job_id && <button type="button" onClick={() => onNavigate(`/app/render/jobs/${job.frames_job_id}`)} className="w-full rounded-xl border border-white/12 bg-ink-900 p-5 text-left text-sm font-medium text-cyan-200 hover:text-white">See the render these frames came from</button>}
           <section className="rounded-xl border border-white/12 bg-ink-900 p-5">
             <FileArchive className="h-5 w-5 text-cyan-300" />
             <h2 className="mt-4 text-sm font-medium text-slate-200">Job details</h2>

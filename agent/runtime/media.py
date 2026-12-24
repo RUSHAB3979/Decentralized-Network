@@ -1,4 +1,4 @@
-"""Convert one customer video with FFmpeg.
+"""Convert one customer video, or join rendered frames into one, with FFmpeg.
 
 The file is a stranger's, and FFmpeg will follow references inside a file to
 other files. A playlist renamed to .mp4 could otherwise read this machine's
@@ -44,6 +44,9 @@ PRESETS = {
     "mp4-720p": ("h264", 1280, 720),
     "hevc-1080p": ("hevc", 1920, 1080),
 }
+JOIN_SPEEDS = {"join-24": 24, "join-25": 25, "join-30": 30, "join-60": 60}
+MAX_FRAMES = 2_000  # The orchestrator's own limit for one render.
+PNG = b"\x89PNG\r\n\x1a\n"
 QUALITY = {
     "h264_nvenc": ["-preset", "p5", "-rc", "vbr", "-cq", "23", "-b:v", "0"],
     "hevc_nvenc": ["-preset", "p5", "-rc", "vbr", "-cq", "26", "-b:v", "0", "-tag:v", "hvc1"],
@@ -110,18 +113,56 @@ def inspect(ffprobe: Path, path: Path, *, untrusted: bool) -> tuple[float, bool]
     return seconds, any(s.get("codec_type") == "video" for s in found.get("streams", []))
 
 
+def _codec(ffmpeg: Path, family: str) -> str:
+    codec = encoder(ffmpeg, family)
+    if codec is None:
+        raise MediaError(f"no working {family} encoder")
+    return codec
+
+
+def _fit(wide: int, high: int, colour: str = "") -> str:
+    """Shrink to these limits, never enlarge. Portrait gets them on their side."""
+    return (
+        f"scale=w='min(iw,if(gte(iw,ih),{wide},{high}))':h='min(ih,if(gte(iw,ih),{high},{wide}))'"
+        f":force_original_aspect_ratio=decrease:force_divisible_by=2{colour},format=yuv420p"
+    )
+
+
+def join_command(ffmpeg: Path, folder: Path, output: Path, preset: str) -> list[str]:
+    if preset not in JOIN_SPEEDS:
+        raise MediaError("this machine does not know that preset")
+    codec = _codec(ffmpeg, "h264")
+    # Without the bt709 parts the file does not say how its colours were
+    # stored, and players guess: the video looks slightly wrong, never broken.
+    fit = _fit(3840, 2160, ":out_color_matrix=bt709:out_range=tv")
+    return [
+        str(ffmpeg), "-hide_banner", "-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file",
+        "-f", "image2", "-framerate", str(JOIN_SPEEDS[preset]), "-start_number", "0", "-c:v", "png",
+        "-i", str(folder / "%06d.png"), "-map_metadata", "-1", "-vf", fit,
+        "-c:v", codec, *QUALITY[codec], "-an",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+        "-movflags", "+faststart", "-fs", str(MAX_OUTPUT_BYTES), "-f", "mp4", str(output),
+    ]
+
+
+def count_pictures(ffprobe: Path, path: Path) -> int:
+    argv = [
+        str(ffprobe), "-v", "error", "-select_streams", "v:0", "-count_packets",
+        "-show_entries", "stream=nb_read_packets", "-of", "json", str(path),
+    ]
+    try:
+        done = winproc.run(argv, timeout=PROBE_TIMEOUT_S, check=False)
+        return int(json.loads(done.stdout or "{}")["streams"][0]["nb_read_packets"])
+    except (OSError, subprocess.SubprocessError, KeyError, IndexError, ValueError) as exc:
+        raise MediaError("the finished video could not be read") from exc
+
+
 def command(ffmpeg: Path, source: Path, output: Path, preset: str) -> list[str]:
     if preset not in PRESETS:
         raise MediaError("this machine does not know that preset")
     family, wide, high = PRESETS[preset]
-    codec = encoder(ffmpeg, family)
-    if codec is None:
-        raise MediaError(f"no working {family} encoder")
-    # A portrait video gets the same limits turned on their side.
-    fit = (
-        f"scale=w='min(iw,if(gte(iw,ih),{wide},{high}))':h='min(ih,if(gte(iw,ih),{high},{wide}))'"
-        ":force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p"
-    )
+    codec = _codec(ffmpeg, family)
+    fit = _fit(wide, high)
     return [
         str(ffmpeg), "-hide_banner", "-nostdin", "-v", "error", "-y", *SAFE_INPUT, "-i", str(source),
         "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1", "-vf", fit,
@@ -130,8 +171,8 @@ def command(ffmpeg: Path, source: Path, output: Path, preset: str) -> list[str]:
     ]
 
 
-def _download(client: httpx.Client, url: str, path: Path) -> None:
-    size = 0
+def _download(client: httpx.Client, url: str, path: Path, size: int = 0) -> int:
+    """Fetch one file. `size` is what was fetched before it; returns the new total."""
     with client.stream("GET", url, timeout=blender.DOWNLOAD_TIMEOUT_S) as response, path.open("wb") as file:
         response.raise_for_status()
         for chunk in response.iter_bytes():
@@ -139,6 +180,16 @@ def _download(client: httpx.Client, url: str, path: Path) -> None:
             if size > blender.MAX_SOURCE_BYTES:
                 raise MediaError("the source file is over the size limit")
             file.write(chunk)
+    return size
+
+
+def _upload(client: httpx.Client, output_url: str | Callable[[], str], output: Path) -> int:
+    size = output.stat().st_size
+    client.put(
+        output_url() if callable(output_url) else output_url, content=blender._file_chunks(output),
+        headers={"Content-Length": str(size)}, timeout=blender.UPLOAD_TIMEOUT_S,
+    ).raise_for_status()
+    return size
 
 
 def _run(argv: list[str], work: Path, cancel: threading.Event | None) -> None:
@@ -192,12 +243,49 @@ def transcode(
         got, _ = inspect(ffprobe, output, untrusted=False)
         if got <= 0 or expected - got > max(1.0, expected * 0.02):
             raise MediaError(f"the result plays for {got:.1f}s but the original for {expected:.1f}s")
-        size = output.stat().st_size
-        client.put(
-            output_url() if callable(output_url) else output_url, content=blender._file_chunks(output),
-            headers={"Content-Length": str(size)}, timeout=blender.UPLOAD_TIMEOUT_S,
-        ).raise_for_status()
-        return size, seconds
+        return _upload(client, output_url, output), seconds
+    finally:
+        if storage is None:
+            client.close()
+        blender._remove_work_dir(work)
+
+
+def join(
+    preset: str, frame_urls: list[str], output_url: str | Callable[[], str], *,
+    cancel: threading.Event | None = None, storage: httpx.Client | None = None,
+) -> tuple[int, float]:
+    """Turn rendered PNG frames into one MP4. Returns (bytes uploaded, seconds spent encoding).
+
+    The frames are numbered here, in the order given. FFmpeg stops without an
+    error at the first missing number, so the original numbers are not used.
+    """
+    found = tools()
+    if not found:
+        raise MediaError("FFmpeg is not installed")
+    if not 1 <= len(frame_urls) <= MAX_FRAMES:
+        raise MediaError("a video needs between 1 and 2000 frames")
+    ffmpeg, ffprobe = found
+    work = Path(tempfile.mkdtemp(prefix="gpu-provider-media-"))
+    client = storage or httpx.Client()
+    try:
+        output, total = work / "output.mp4", 0
+        argv = join_command(ffmpeg, work, output, preset)
+        for number, url in enumerate(frame_urls):
+            if cancel is not None and cancel.is_set():
+                raise MediaError("the job is no longer assigned to this machine")
+            path = work / f"{number:06d}.png"
+            total = _download(client, url, path, total)
+            with path.open("rb") as file:
+                if file.read(len(PNG)) != PNG:
+                    raise MediaError(f"frame {number + 1} is not a PNG picture")
+        started = time.monotonic()
+        _run(argv, work, cancel)
+        seconds = time.monotonic() - started
+        # A damaged picture is dropped and FFmpeg still exits 0.
+        pictures = count_pictures(ffprobe, output)
+        if pictures != len(frame_urls):
+            raise MediaError(f"the video has {pictures} pictures but the render has {len(frame_urls)}")
+        return _upload(client, output_url, output), seconds
     finally:
         if storage is None:
             client.close()

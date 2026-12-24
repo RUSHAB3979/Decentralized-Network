@@ -88,6 +88,19 @@ export function createMediaJob(payload) {
   });
 }
 
+// An estimate, a hard maximum and a locked price. Works for one job, for a day.
+export function createQuote(payload) {
+  return renderRequest('/quotes', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+// Asking twice returns the same video, so a retry never pays twice.
+export function createVideoFromFrames(jobId, payload) {
+  return renderRequest(`/render/jobs/${encodeURIComponent(jobId)}/video`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export class RenderUploadError extends Error {
   constructor(message, code, options) {
     super(message, options);

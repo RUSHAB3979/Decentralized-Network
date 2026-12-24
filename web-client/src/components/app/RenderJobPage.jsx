@@ -23,6 +23,7 @@ import {
   reissueRenderUploadUrl,
   uploadRenderSource,
 } from '../../services/renderApi';
+import RenderQuote from './RenderQuote';
 import {
   formatBytes,
   outputText,
@@ -141,11 +142,17 @@ const RenderJobPage = ({ onNavigate }) => {
 
   useEffect(() => () => uploadController.current?.abort(), []);
 
-  const quote = useMemo(() => {
+  const frameCount = useMemo(() => {
     const start = Number(frameStart) || 1;
     const end = Number(frameEnd) || start;
-    return { frameCount: Math.max(1, end - start + 1) };
+    return Math.max(1, end - start + 1);
   }, [frameStart, frameEnd]);
+  const [quoted, setQuoted] = useState(null);
+  const quote = quoted?.frame_count === frameCount ? quoted : null;
+  const takeQuote = (next) => {
+    setQuoted(next);
+    if (next) setSpendingLimit((next.max_micros / 1_000_000).toFixed(2));
+  };
 
   const submit = async (event) => {
     event.preventDefault();
@@ -158,7 +165,7 @@ const RenderJobPage = ({ onNavigate }) => {
     const supportedEngine = engine === 'cycles' || engine === 'eevee';
     const video = kind === 'video';
     const badFrames = !Number.isInteger(start) || start < 1 || !Number.isInteger(end) || end < start || !supportedOutput || !supportedEngine;
-    if (!Number.isFinite(limit) || limit < 0.1 || (!video && badFrames)) {
+    if (!Number.isFinite(limit) || limit < 0.01 || (!video && badFrames)) {
       setSubmission({ ...INITIAL_SUBMISSION, phase: 'error', failedStep: 'create', error: 'Check the frame range, render engine, output format, and spending limit, then try again.' });
       return;
     }
@@ -180,6 +187,7 @@ const RenderJobPage = ({ onNavigate }) => {
         output_format: output,
         source_bytes: file.size,
         spending_limit_usd: limit,
+        ...(quote ? { quote_id: quote.quote_id } : {}),
       };
       // The 202 response intentionally contains only upload coordination data.
       // Retain the submitted fields locally so the in-progress and failed-upload
@@ -282,6 +290,7 @@ const RenderJobPage = ({ onNavigate }) => {
     uploadController.current?.abort();
     setSubmission(INITIAL_SUBMISSION);
     setFile(null);
+    setQuoted(null); // A quote works for one job.
     setFrameStart(1);
     setFrameEnd(120);
   };
@@ -352,7 +361,7 @@ const RenderJobPage = ({ onNavigate }) => {
               <label className="app-field"><span>Output format</span><select value={output} onChange={(event) => setOutput(event.target.value)}><option value="png">PNG sequence</option><option value="exr">OpenEXR sequence</option></select></label>
               <label className="app-field"><span>Region preference · Preview</span><select value={region} onChange={(event) => setRegion(event.target.value)}><option value="auto">Auto · best value</option><option value="india">India</option><option value="asia">Asia Pacific</option><option value="global">Global</option></select></label>
             </div>
-            <p className="mt-4 text-[13px] leading-5 text-slate-400">Region is a preview preference and is not part of the current render-job API contract. To get a video, render frames and join them yourself for now.</p></>}
+            <p className="mt-4 text-[13px] leading-5 text-slate-400">Region is a preview preference and is not part of the current render-job API contract. To get a video, choose PNG and join the frames from the job page when they are done.</p></>}
           </section>
 
           {kind === 'blender' && <section className="rounded-xl border border-white/12 bg-ink-900 p-5 sm:p-6">
@@ -379,12 +388,13 @@ const RenderJobPage = ({ onNavigate }) => {
           <section className="rounded-xl border border-white/12 bg-ink-900 p-5">
             <div className="flex items-center justify-between"><h2 className="text-sm font-medium text-slate-100">Cost</h2><Sparkles className="h-4 w-4 text-indigo-300" /></div>
             <div className="mt-5 space-y-3 border-y border-white/12 py-4 text-sm">
-              {kind === 'blender' && <div className="flex justify-between gap-4"><span className="text-slate-400">Frames</span><span className="font-mono text-slate-300">{quote.frameCount}</span></div>}
+              {kind === 'blender' && <div className="flex justify-between gap-4"><span className="text-slate-400">Frames</span><span className="font-mono text-slate-300">{frameCount}</span></div>}
               <div className="flex justify-between gap-4"><span className="text-slate-400">Output</span><span className="uppercase text-slate-300">{kind === 'video' ? 'mp4' : output}</span></div>
               <div className="flex justify-between gap-4"><span className="text-slate-400">You pay for</span><span className="text-right text-slate-300">Working time only</span></div>
             </div>
-            <p className="mt-4 text-[13px] leading-5 text-slate-400">Finished work is charged in test credits, never above your limit. Failed work is free. There is no estimate yet, because machines have not been measured.</p>
-            <label className="app-field mt-5"><span>Hard spending limit</span><div className="relative"><span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-slate-400">$</span><input type="number" min="0.10" step="0.10" value={spendingLimit} onChange={(event) => setSpendingLimit(event.target.value)} className="!pl-7" required /></div></label>
+            <p className="mt-4 text-[13px] leading-5 text-slate-400">Finished work is charged in test credits, never above your limit. Failed work is free.</p>
+            {kind === 'blender' && <RenderQuote frameCount={frameCount} quote={quote} onQuote={takeQuote} disabled={creating} />}
+            <label className="app-field mt-5"><span>Hard spending limit</span><div className="relative"><span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-slate-400">$</span><input type="number" min="0.01" step="0.01" value={spendingLimit} onChange={(event) => setSpendingLimit(event.target.value)} className="!pl-7" required /></div></label>
             <button type="submit" disabled={!file || creating} className="group mt-5 flex w-full items-center justify-center gap-2 rounded-lg bg-coral-500 hover:bg-coral-400 px-4 py-3 text-sm font-semibold text-ink-950 transition-all hover:bg-white disabled:cursor-not-allowed disabled:opacity-35">
               {creating ? <><LoaderCircle className="h-3.5 w-3.5 animate-spin" /> Creating job…</> : <>{kind === 'video' ? 'Convert video' : 'Submit render job'} <ChevronRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" /></>}
             </button>

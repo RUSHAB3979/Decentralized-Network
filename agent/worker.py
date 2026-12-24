@@ -289,9 +289,15 @@ class Worker:
     ) -> dict:
         """Execute one frame or one video and shape the result wire body."""
         if frame["engine"] == "ffmpeg":
-            output_bytes, seconds = media.transcode(
-                frame["preset"], frame["source_url"], output_url or frame["output_url"], cancel=cancel, storage=storage
-            )
+            target = output_url or frame["output_url"]
+            if frame.get("frame_urls"):
+                output_bytes, seconds = media.join(
+                    frame["preset"], frame["frame_urls"], target, cancel=cancel, storage=storage
+                )
+            else:
+                output_bytes, seconds = media.transcode(
+                    frame["preset"], frame["source_url"], target, cancel=cancel, storage=storage
+                )
             return {"status": "completed", "output_bytes": output_bytes, "render_seconds": seconds, "error_code": None}
         if self.blender_binary is None or self.blender_version is None:
             raise blender.BlenderError("rendering was not enabled at worker startup")

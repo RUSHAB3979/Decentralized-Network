@@ -37,6 +37,21 @@ These are the parts to review by hand. Each row names the test that fails if the
 | Embeddings | Vectors are paired with the wrong texts | One vector per input, equal lengths, finite numbers, and no silent cutting of long text | `test_vectors_that_do_not_match_the_input_fail_and_are_not_billed` |
 | Broken machine | It fails every job instantly and drains the queue | Ten minutes without work after three failures in a row | `test_a_machine_rests_after_three_failures_in_a_row` |
 
+## Price quotes and videos from frames
+
+A **quote** (`orchestrator/quotes.py`) is an estimate, a hard maximum and a locked price for one render, valid for a day. The time per frame comes from the customer or from a finished job of theirs. The server never invents one. The maximum is 150% of the estimate, and the job stops there.
+
+A **video from frames** (`POST /v1/render/jobs/{id}/video`) is a second, separately charged job that joins a finished PNG render into one MP4.
+
+| How it could go wrong quietly | What prevents it | Test |
+|---|---|---|
+| The price changes after the quote | The job is charged at the price stored in the quote | `test_a_price_change_does_not_reach_a_quoted_job` |
+| One quote pays for two jobs | A unique index in the database | `test_a_quote_works_once_even_for_two_requests_together` |
+| A job that ran out of money looks cheap and sets a low estimate | It is refused as a sample | `test_a_job_cut_short_or_unfinished_is_not_a_measurement` |
+| Two clicks make, and charge for, two videos | The second request returns the first video | `test_asking_twice_makes_one_video_and_a_failed_one_can_be_retried` |
+| FFmpeg drops a damaged frame and still reports success | The agent counts the pictures in the result | `test_a_damaged_frame_fails_the_video_instead_of_vanishing` |
+| Players guess the colours wrong | The file states how its colours are stored | `test_the_colours_survive` |
+
 ## What this does not do
 
 - **It is not a sandbox.** A Windows Job Object stops leftovers, not attacks. [The accepted design](../security/render-sandbox-design.md) needs a full virtual machine with its own GPU, on certified hardware. Until then the per-account and per-machine approval gates stay.
@@ -45,7 +60,7 @@ These are the parts to review by hand. Each row names the test that fails if the
 - Game controllers are not supported. A launcher that hands over to a program already running, such as Steam, looks like the game closed.
 - Games need Windows 10 version 2004 or newer, to take one program's picture and sound without the rest of the PC. Microsoft promises the sound part only from build 20348 (Windows 11). A PC that cannot do it offers the stream test and nothing else.
 - The packaged `.exe` does not include GStreamer, so it offers no live sessions yet. Run the agent from source for the pilot.
-- Not built: customer-requested model deployments, projects, price quotes, joining frames into a video, AI upscaling, real payments and payouts.
+- Not built: customer-requested model deployments, projects, AI upscaling, real payments and payouts.
 
 ## Turning it on
 
@@ -54,7 +69,8 @@ Deploy the orchestrator **before** any new agent, because older servers refuse t
 1. Run a [coturn](https://github.com/coturn/coturn) relay with `use-auth-secret`. Set `TURN_URLS` and `TURN_STATIC_SECRET` on the orchestrator. Without them, sessions are refused with an explanation.
 2. On the provider's PC, use Python 3.11 and install `agent/requirements.txt` and `agent/requirements-sessions.txt`. Install FFmpeg if it should convert videos.
 3. Approve the machine and the customer with the `/v1/operator/...` endpoints. Your own account needs `is_operator` set in the database.
-4. Start the stream test from **Cloud gaming** and use **Measure delay**.
+4. For renders and videos, build the web app with `VITE_RENDER_STORAGE_ORIGIN` set to the address in `RENDER_STORAGE_ENDPOINT`, without a path. Without it the browser blocks every upload. The bucket must also allow `PUT` from the web app's address in its CORS settings.
+5. Start the stream test from **Cloud gaming** and use **Measure delay**.
 
 Set `BILLING_ENFORCED=true` only after giving pilot accounts credit. From then on a customer with no credit gets HTTP 402.
 

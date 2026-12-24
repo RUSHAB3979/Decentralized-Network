@@ -115,3 +115,99 @@ def test_losing_the_job_stops_ffmpeg_and_uploads_nothing(tmp_path):
 def test_an_unknown_preset_never_becomes_a_command(tmp_path):
     with pytest.raises(media.MediaError, match="does not know"):
         media.command(media.tools()[0], tmp_path / "a", tmp_path / "b", "-vf movie=/etc/passwd")
+
+
+# ------------------------------------------------------------------ joining frames
+
+
+def pictures(tmp_path, count, size="320x240", source="testsrc2"):
+    folder = tmp_path / "frames"
+    folder.mkdir()
+    subprocess.run(
+        [FFMPEG, "-v", "error", "-f", "lavfi", "-i", source if ":" in source else f"{source}=size={size}:rate=10", "-frames:v", str(count),
+         str(folder / "%04d.png")], check=True, timeout=30,
+    )
+    return [path.read_bytes() for path in sorted(folder.iterdir())]
+
+
+def join(frames, preset="join-24", **options):
+    sent, asked = [], []
+
+    def storage(request):
+        if request.method == "GET":
+            asked.append(request.url.path)
+            return httpx.Response(200, content=frames[int(request.url.path.strip("/"))])
+        sent.append(request.read())
+        return httpx.Response(200)
+
+    urls = [f"https://s.test/{number}" for number in range(len(frames))]
+    with httpx.Client(transport=httpx.MockTransport(storage)) as client:
+        try:
+            media.join(preset, urls, "https://s.test/out", storage=client, **options)
+        finally:
+            join.sent, join.asked = sent, asked
+    return sent[0]
+
+
+def probe(tmp_path, data, entries):
+    path = tmp_path / "joined.mp4"
+    path.write_bytes(data)
+    done = subprocess.run(
+        ["ffprobe", "-v", "error", "-count_packets", "-show_entries", f"stream={entries}", "-of", "default=nk=1:nw=1", str(path)],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    return done.stdout.split()
+
+
+@pytest.mark.parametrize(("preset", "rate"), [("join-24", "24/1"), ("join-60", "60/1")])
+def test_every_frame_is_in_the_video_at_the_chosen_speed(tmp_path, preset, rate):
+    data = join(pictures(tmp_path, 13), preset)
+    assert probe(tmp_path, data, "r_frame_rate,nb_read_packets") == [rate, "13"]
+
+
+def test_an_odd_sized_render_still_makes_a_video(tmp_path):
+    data = join(pictures(tmp_path, 3, size="321x241"))
+    assert probe(tmp_path, data, "width,height") == ["320", "240"]
+
+
+def test_the_colours_survive(tmp_path):
+    """Red, stored one way and read another, comes back as a different red."""
+    data = join(pictures(tmp_path, 3, size="64x64", source="color=c=0xC83214:rate=10:size=64x64"))
+    assert probe(tmp_path, data, "color_space,color_range") == ["tv", "bt709"]
+    raw = subprocess.run(
+        [FFMPEG, "-v", "error", "-i", str(tmp_path / "joined.mp4"), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        check=True, capture_output=True, timeout=30,
+    ).stdout
+    assert all(abs(got - want) <= 4 for got, want in zip(raw[:3], (0xC8, 0x32, 0x14), strict=True)), tuple(raw[:3])
+
+
+def test_a_damaged_frame_fails_the_video_instead_of_vanishing(tmp_path):
+    frames = pictures(tmp_path, 6)
+    frames[3] = frames[3][:60]
+    with pytest.raises(media.MediaError):
+        join(frames)
+    assert join.sent == []
+
+
+def test_a_frame_that_is_not_a_picture_is_refused_before_ffmpeg_sees_it(tmp_path):
+    frames = pictures(tmp_path, 3)
+    frames[1] = b"#EXTM3U\nfile:///etc/passwd\n"
+    with pytest.raises(media.MediaError, match="frame 2 is not a PNG"):
+        join(frames)
+    assert join.sent == []
+
+
+def test_losing_the_job_stops_the_downloads(tmp_path):
+    lost = threading.Event()
+    lost.set()
+    with pytest.raises(media.MediaError, match="no longer assigned"):
+        join(pictures(tmp_path, 3), cancel=lost)
+    assert join.asked == [] and join.sent == []
+
+
+def test_the_size_limit_counts_all_frames_together(tmp_path, monkeypatch):
+    frames = pictures(tmp_path, 4)
+    monkeypatch.setattr(media.blender, "MAX_SOURCE_BYTES", len(frames[0]) * 2)
+    with pytest.raises(media.MediaError, match="size limit"):
+        join(frames)
+    assert len(join.asked) < 4

@@ -758,3 +758,29 @@ END $$;
 DROP TRIGGER IF EXISTS ledger_entries_append_only ON ledger_entries;
 CREATE TRIGGER ledger_entries_append_only BEFORE UPDATE OR DELETE ON ledger_entries
     FOR EACH ROW EXECUTE FUNCTION ledger_is_append_only();
+
+-- ---------------------------------------------------------------------------
+-- PRICE QUOTES. See orchestrator/quotes.py. The price is copied into the row,
+-- so a later price change cannot reach a job that was already quoted.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS render_quotes (
+    quote_id         TEXT PRIMARY KEY,
+    user_id          TEXT        NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    frame_count      INTEGER     NOT NULL CHECK (frame_count > 0),
+    ms_per_frame     BIGINT      NOT NULL CHECK (ms_per_frame > 0),
+    basis            TEXT        NOT NULL CHECK (basis IN ('customer', 'sample')),
+    price_micros     BIGINT      NOT NULL CHECK (price_micros >= 0),
+    price_per_units  BIGINT      NOT NULL CHECK (price_per_units > 0),
+    estimate_micros  BIGINT      NOT NULL CHECK (estimate_micros >= 0),
+    max_micros       BIGINT      NOT NULL CHECK (max_micros >= estimate_micros),
+    created_at       TIMESTAMPTZ NOT NULL,
+    expires_at       TIMESTAMPTZ NOT NULL
+);
+ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS quote_id TEXT REFERENCES render_quotes(quote_id);
+-- One job per quote, whatever two simultaneous requests do.
+CREATE UNIQUE INDEX IF NOT EXISTS render_jobs_quote_idx ON render_jobs (quote_id) WHERE quote_id IS NOT NULL;
+
+-- A video made from a finished render. It has engine 'ffmpeg', one frame and a
+-- 'join-<fps>' preset, and reads the frames of this job instead of an upload.
+ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS frames_job_id TEXT REFERENCES render_jobs(job_id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS render_jobs_frames_job_idx ON render_jobs (frames_job_id) WHERE frames_job_id IS NOT NULL;
