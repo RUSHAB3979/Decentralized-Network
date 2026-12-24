@@ -105,6 +105,8 @@ if sys.platform == "win32":
     _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     _WindowCallback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     _user32.EnumWindows.argtypes = [_WindowCallback, wintypes.LPARAM]
+    _user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    _user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 
     class _WindowsTree:
         def __init__(self, command: list[str], cwd: Path, **pipes: object) -> None:
@@ -139,6 +141,10 @@ if sys.platform == "win32":
             raise LaunchError(f"could not contain the application: {step} (Windows error {error})")
 
         def pids(self) -> set[int]:
+            if self._job is None:
+                # Closing the container ended everything in it. Asked about no
+                # container, Windows answers with the one this app runs in.
+                return set()
             listing = _ProcessList()
             if not _kernel32.QueryInformationJobObject(
                 self._job, _PROCESS_LIST, ctypes.byref(listing), ctypes.sizeof(listing), None
@@ -148,7 +154,8 @@ if sys.platform == "win32":
             return set(listing.Ids[: listing.InList])
 
         def kill(self) -> None:
-            _kernel32.TerminateJobObject(self._job, 1)
+            if self._job is not None:
+                _kernel32.TerminateJobObject(self._job, 1)
 
         def close(self) -> None:
             if self._job:

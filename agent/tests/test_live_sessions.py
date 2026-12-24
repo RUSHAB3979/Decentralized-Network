@@ -1,7 +1,8 @@
 """Hosting a session, mostly the ways it goes wrong.
 
-The media process here is a small stand-in script, so these run anywhere. The
-real one is exercised end to end by scripts/session_e2e (see docs/adr/0007).
+The media process here is a small stand-in script, so these run anywhere. No
+automatic test plays a real stream in a browser. That is done by hand, with the
+stream test described in docs/adr/0007.
 """
 
 from __future__ import annotations
@@ -152,6 +153,21 @@ def test_bitrate_falls_with_loss_recovers_and_stays_in_bounds():
 def test_relay_credentials_are_escaped():
     uri = stream.turn_uri("turn:relay.test:3478?transport=udp", "1700:ses_a-host", "a+b/c=")
     assert uri == "turn://1700%3Ases_a-host:a%2Bb%2Fc%3D@relay.test:3478?transport=udp"
+
+
+def test_a_stream_that_loses_its_picture_says_so_and_ends(capsys):
+    ended = []
+
+    class Broken:
+        GLib = type("GLib", (), {"idle_add": staticmethod(lambda call: call())})
+        loop = type("Loop", (), {"quit": staticmethod(lambda: ended.append(True))})
+
+        def _pump(self):
+            raise RuntimeError("the frame was refused")
+
+    stream.Stream._move_frames(Broken())
+    said = json.loads(capsys.readouterr().out)
+    assert said["type"] == "error" and "the frame was refused" in said["detail"] and ended == [True]
 
 
 # ------------------------------------------------------------------ processes
@@ -333,6 +349,17 @@ def test_an_application_that_closes_or_never_shows_a_window_ends_the_session(pla
     monkeypatch.setattr(host, "WINDOW_TIMEOUT_S", 0.5)
     assert play(title="blank") == "no_window"
     assert all(e["cleaned"] for e in play.market.ended)
+
+
+def test_games_are_offered_only_where_one_program_can_be_captured(monkeypatch):
+    write_profiles({"game": {"executable": sys.executable}})
+    monkeypatch.setattr(host, "_encoder", None)
+    monkeypatch.setattr(host, "_captures", False)
+    for answer, offered in ((False, (profiles.STREAM_TEST,)), (True, ("game", profiles.STREAM_TEST))):
+        found = {"type": "probe", "encoder": "fake", "hardware": True, "capture": answer}
+        monkeypatch.setattr(host, "_stream_command", lambda f=found: [sys.executable, "-c", f"print({json.dumps(f)!r})"])
+        host.probe()
+        assert host.capability().titles == tuple(sorted(offered))
 
 
 def test_a_machine_without_an_encoder_offers_nothing(monkeypatch):

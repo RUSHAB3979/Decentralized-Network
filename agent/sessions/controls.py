@@ -173,6 +173,14 @@ if sys.platform == "win32":
     _user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
     _user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 
+    def use_real_pixels() -> None:
+        """Call first, before anything here asks about the screen.
+
+        Windows otherwise gives this process scaled positions, and on a screen
+        set to 150% a click can land beside its target.
+        """
+        _user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # per monitor, version 2
+
     class WindowsInjector:
         """Presses keys through SendInput, only while the session's window is in front."""
 

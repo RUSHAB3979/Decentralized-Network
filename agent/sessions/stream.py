@@ -32,22 +32,22 @@ from agent.sessions import controls
 REPEAT_AFTER_S = 0.1
 STATS_EVERY_S = 2
 
-# (element, hardware?, settings). Tried in order; the first one that really
-# encodes a few frames on this machine is used.
+# (element, settings). Tried in order; the first one that really encodes a few
+# frames on this machine is used.
 _LOW_DELAY_NV = {
     "rc-mode": "cbr", "preset": "p3", "tune": "ultra-low-latency", "zerolatency": "true",
     "gop-size": "-1", "bframes": "0", "repeat-sequence-header": "true",
 }
 WINDOWS_ENCODERS = (
-    ("nvd3d11h264enc", True, _LOW_DELAY_NV),
-    ("amfh264enc", True, {"usage": "ultra-low-latency", "rate-control": "cbr", "gop-size": "1024"}),
-    ("qsvh264enc", True, {"low-latency": "true", "rate-control": "cbr", "gop-size": "1024", "b-frames": "0"}),
-    ("mfh264enc", True, {"low-latency": "true", "rc-mode": "cbr", "gop-size": "1024", "bframes": "0"}),
+    ("nvd3d11h264enc", _LOW_DELAY_NV),
+    ("amfh264enc", {"usage": "ultra-low-latency", "rate-control": "cbr", "gop-size": "1024"}),
+    ("qsvh264enc", {"low-latency": "true", "rate-control": "cbr", "gop-size": "1024", "b-frames": "0"}),
+    ("mfh264enc", {"low-latency": "true", "rc-mode": "cbr", "gop-size": "1024", "bframes": "0"}),
 )
 OTHER_ENCODERS = (
-    ("vah264lpenc", True, {"rate-control": "cbr", "key-int-max": "1024", "b-frames": "0", "target-usage": "7"}),
-    ("vah264enc", True, {"rate-control": "cbr", "key-int-max": "1024", "b-frames": "0", "target-usage": "7"}),
-    ("x264enc", False, {"tune": "zerolatency", "speed-preset": "superfast", "key-int-max": "1024", "bframes": "0"}),
+    ("vah264lpenc", {"rate-control": "cbr", "key-int-max": "1024", "b-frames": "0", "target-usage": "7"}),
+    ("vah264enc", {"rate-control": "cbr", "key-int-max": "1024", "b-frames": "0", "target-usage": "7"}),
+    ("x264enc", {"tune": "zerolatency", "speed-preset": "superfast", "key-int-max": "1024", "bframes": "0"}),
 )
 # A missing one of these changes behaviour enough that the encoder is not used.
 _ESSENTIAL = {"bframes", "b-frames", "gop-size", "key-int-max"}
@@ -88,6 +88,14 @@ def emit(kind: str, **fields: object) -> None:
 
 def _gst():
     """GStreamer's bindings. Imported late so the rest of the app never needs them."""
+    try:
+        # The Windows packages keep their files in folders of their own, where
+        # Python does not look until this is called.
+        import gstreamer_libs  # noqa: PLC0415
+    except ImportError:
+        pass  # Installed by the system instead, as on Linux.
+    else:
+        gstreamer_libs.setup_python_environment()
     import gi  # noqa: PLC0415
 
     gi.require_version("Gst", "1.0")
@@ -110,17 +118,41 @@ def _configure(Gst, element, settings: dict[str, str]) -> set[str]:
     return missing
 
 
+def _to_encoder(Gst, name: str) -> str:
+    """How a picture that is on the GPU reaches this encoder."""
+    templates = Gst.ElementFactory.find(name).get_static_pad_templates()
+    on_gpu = any(
+        "memory:D3D11Memory" in t.get_caps().to_string() for t in templates if t.direction == Gst.PadDirection.SINK
+    )
+    return "" if on_gpu else "! d3d11download "
+
+
+def window_picture(window: int, width: int, height: int, fps: int) -> str:
+    """One window's inside, scaled on the GPU. Never the screen around or above it."""
+    return (
+        f"d3d11screencapturesrc window-handle={int(window)} capture-api=wgc "
+        f"window-capture-mode=client show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate={fps}/1 "
+        "! d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12,"
+        f"width={width},height={height},pixel-aspect-ratio=1/1 "
+    )
+
+
 def find_encoder() -> tuple[str, bool] | None:
     """The first encoder that actually produces video here, and if it is hardware."""
     _GLib, Gst, _sdp, _rtc = _gst()
     if Gst.ElementFactory.find("webrtcbin") is None or Gst.ElementFactory.find("nicesrc") is None:
         return None
-    for name, hardware, settings in WINDOWS_ENCODERS if sys.platform == "win32" else OTHER_ENCODERS:
-        if Gst.ElementFactory.find(name) is None:
+    windows = sys.platform == "win32"
+    for name, settings in WINDOWS_ENCODERS if windows else OTHER_ENCODERS:
+        factory = Gst.ElementFactory.find(name)
+        if factory is None:
             continue
+        # The same formats a session uses. An encoder that passes here and then
+        # refuses the real picture would fail every customer it is given.
+        gpu = f"! d3d11upload ! video/x-raw(memory:D3D11Memory),format=NV12 {_to_encoder(Gst, name)}" if windows else ""
         pipeline = Gst.parse_launch(
-            "videotestsrc num-buffers=10 ! video/x-raw,width=1280,height=720,framerate=60/1 ! videoconvert ! "
-            f"{name} name=encoder ! video/x-h264 ! fakesink"
+            "videotestsrc num-buffers=10 ! video/x-raw,format=NV12,width=1280,height=720,framerate=60/1 "
+            f"{gpu}! {name} name=encoder ! video/x-h264,profile=constrained-baseline ! fakesink"
         )
         missing = _configure(Gst, pipeline.get_by_name("encoder"), settings)
         if missing & _ESSENTIAL:
@@ -132,7 +164,7 @@ def find_encoder() -> tuple[str, bool] | None:
         )
         pipeline.set_state(Gst.State.NULL)
         if message is not None and message.type == Gst.MessageType.EOS:
-            return name, hardware
+            return name, "Hardware" in factory.get_metadata("klass")
         print(f"[stream] {name} is installed but does not work here", file=sys.stderr)
     return None
 
@@ -168,6 +200,20 @@ class _TestPicture:
     def wheel(self, steps: int) -> None: ...
 
 
+def can_capture() -> bool:
+    """Whether one program's window and sound can be taken on their own here.
+
+    GStreamer leaves these settings out on a Windows that cannot do it. Offering
+    games there would send customers to sessions that can never start.
+    """
+    _GLib, Gst, _sdp, _rtc = _gst()
+    for name, setting in (("d3d11screencapturesrc", "window-handle"), ("wasapi2src", "loopback-target-pid")):
+        element = Gst.ElementFactory.make(name)
+        if element is None or element.find_property(setting) is None:
+            return False
+    return True
+
+
 class Stream:
     def __init__(self, start: dict) -> None:
         self.GLib, self.Gst, self.GstSdp, self.GstWebRTC = _gst()
@@ -186,7 +232,7 @@ class Stream:
         Gst, source = self.Gst, start["source"]
         width, height, fps = start.get("width", 1920), start.get("height", 1080), start.get("fps", 60)
         encoder, settings = next(
-            (name, conf) for name, _hw, conf in (*WINDOWS_ENCODERS, *OTHER_ENCODERS) if name == start["encoder"]
+            (name, conf) for name, conf in (*WINDOWS_ENCODERS, *OTHER_ENCODERS) if name == start["encoder"]
         )
         if source["kind"] == "test":
             picture = (
@@ -196,12 +242,7 @@ class Stream:
             )
             sound = "audiotestsrc is-live=true wave=ticks volume=0.05"
         else:
-            picture = (
-                f"d3d11screencapturesrc window-handle={int(source['window'])} capture-api=wgc "
-                f"window-capture-mode=client show-cursor=true ! video/x-raw(memory:D3D11Memory),framerate={fps}/1 "
-                "! d3d11convert ! video/x-raw(memory:D3D11Memory),format=NV12,"
-                f"width={width},height={height},pixel-aspect-ratio=1/1"
-            )
+            picture = window_picture(source["window"], width, height, fps) + _to_encoder(Gst, encoder)
             # Only the game's own sound. The provider's calls and music are not
             # the customer's to hear.
             sound = (
@@ -265,7 +306,7 @@ class Stream:
         self.channel = channel
         if self.pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             raise RuntimeError("the capture or the encoder did not start")
-        threading.Thread(target=self._pump, name="frames", daemon=True).start()
+        threading.Thread(target=self._move_frames, name="frames", daemon=True).start()
         self.GLib.timeout_add_seconds(STATS_EVERY_S, self._stats)
         try:
             self.loop.run()
@@ -274,9 +315,19 @@ class Stream:
             self._release_controls()
             self.pipeline.set_state(Gst.State.NULL)
 
+    def _move_frames(self) -> None:
+        try:
+            self._pump()
+        except Exception as exc:  # noqa: BLE001 -- without this the stream stays up with no picture
+            emit("error", detail=f"{type(exc).__name__}: {exc}"[:200])
+            self.GLib.idle_add(self.loop.quit)
+
     def _pump(self) -> None:
         """Move the newest captured frame to the encoder, repeating a still one."""
         Gst = self.Gst
+        # Everything but its time, which appsrc sets. Newer bindings refuse to
+        # change the time of a frame that already has one.
+        parts = Gst.BufferCopyFlags.FLAGS | Gst.BufferCopyFlags.META | Gst.BufferCopyFlags.MEMORY
         captured, frames = self.pipeline.get_by_name("captured"), self.pipeline.get_by_name("frames")
         last = None
         while not self.stopping.is_set():
@@ -290,9 +341,8 @@ class Stream:
                 continue
             # A new header on the same picture memory: nothing is copied, even
             # when the picture lives on the GPU.
-            frame = last.get_buffer().copy()
-            frame.pts = frame.dts = frame.duration = Gst.CLOCK_TIME_NONE
-            frames.emit("push-buffer", frame)
+            picture = last.get_buffer()
+            frames.emit("push-buffer", picture.copy_region(parts, 0, picture.get_size()))
 
     def _count(self, _pad, info):
         self._frames += 1
@@ -392,13 +442,16 @@ class Stream:
 
 def main(argv: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if argv is None else argv
+    if sys.platform == "win32":
+        controls.use_real_pixels()
     if "--probe" in arguments:
         try:
             found = find_encoder()
+            capture = can_capture()
         except (ImportError, ValueError) as exc:
             print(f"[stream] GStreamer is not installed: {exc}", file=sys.stderr)
-            found = None
-        emit("probe", encoder=found[0] if found else None, hardware=bool(found and found[1]))
+            found, capture = None, False
+        emit("probe", encoder=found[0] if found else None, hardware=bool(found and found[1]), capture=capture)
         return 0
     try:
         stream = Stream(json.loads(sys.stdin.readline()))

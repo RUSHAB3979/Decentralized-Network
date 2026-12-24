@@ -32,7 +32,8 @@ from agent.core.lease import Lease, LeaseKeeper
 from agent.sessions import launcher, profiles
 
 ROOT = Path(__file__).resolve().parents[2]
-PROBE_TIMEOUT_S = 60.0
+# The first run on a PC also has to index a few hundred GStreamer files.
+PROBE_TIMEOUT_S = 180.0
 WINDOW_TIMEOUT_S = 60.0
 REQUEST_TIMEOUT_S = 10.0
 RENEW_EVERY_S = 5.0
@@ -47,6 +48,7 @@ class Capability:
 
 
 _encoder: str | None = None
+_captures = False  # one program's window and sound, apart from the rest of the PC
 
 
 def _stream_command() -> list[str] | None:
@@ -60,7 +62,7 @@ def _stream_command() -> list[str] | None:
 
 def probe() -> None:
     """Find out, once, whether this machine can encode a stream. Slow."""
-    global _encoder
+    global _encoder, _captures
     command = _stream_command()
     if command is None:
         return
@@ -79,8 +81,10 @@ def probe() -> None:
         process.stop()
     if found["encoder"] and (found["hardware"] or sys.platform != "win32"):
         # Encoding in software on a gaming PC takes the CPU from the game.
-        _encoder = found["encoder"]
+        _encoder, _captures = found["encoder"], bool(found.get("capture"))
     print(f"[sessions] video encoder: {_encoder or 'none, live sessions are off'}")
+    if _encoder and not _captures:
+        print("[sessions] one program cannot be captured here; offering the stream test only")
 
 
 def capability() -> Capability:
@@ -88,8 +92,7 @@ def capability() -> Capability:
     if _encoder is None:
         return Capability()
     titles = profiles.load()
-    if sys.platform != "win32":
-        # Capturing one application's window is only implemented on Windows.
+    if not _captures:
         titles = {k: v for k, v in titles.items() if v.executable is None}
     return Capability(_encoder, tuple(sorted(titles))[:100])
 
