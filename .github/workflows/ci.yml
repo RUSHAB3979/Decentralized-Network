@@ -259,6 +259,10 @@ jobs:
       - name: Compile check
         run: git ls-files '*.py' -z | xargs -0 --no-run-if-empty python -m py_compile
 
+      # The video tests skip themselves without it, which would look like a pass.
+      - name: Install FFmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
       # pytest exits 5 for "no tests collected", which is the current state of
       # the migration. Tolerate exactly that code and nothing else: a blanket
       # `|| true` would also swallow exit 4 (bad test-discovery config) and
@@ -274,6 +278,46 @@ jobs:
             exit 0
           fi
           exit "$code"
+
+  # The credential store and the process containment call Windows directly.
+  # Linux tests use stand-ins for both, so only this job exercises them.
+  python-windows:
+    name: Python — agent on Windows
+    runs-on: windows-latest
+    timeout-minutes: 15
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install agent dependencies
+        run: pip install pytest==9.1.1 -r agent/requirements.txt -r agent/requirements-sessions.txt
+      # Not on these machines. Without it every video test is skipped and the
+      # job still looks green.
+      - name: Install FFmpeg
+        run: |
+          choco install ffmpeg --no-progress -y
+          ffmpeg -version
+          ffprobe -version
+      # The driver behind virtual game controllers. Its author retired it, and a
+      # runner may refuse it, so this step may fail. The test is then skipped.
+      - name: Install the controller driver
+        continue-on-error: true
+        timeout-minutes: 3
+        run: choco install vigembus --no-progress -y
+      # -rs lists what was skipped and why.
+      - name: Pytest
+        run: pytest -rs agent
+      # What owners get is this folder, not the Python source.
+      # Also after a failed test, so one run shows both results.
+      - name: Build the stream program and check that it is complete
+        if: ${{ !cancelled() }}
+        run: |
+          pip install pyinstaller==6.22.3
+          pyinstaller --noconfirm --distpath dist packaging/GPUStream.spec
+          dist/GPUStream/GPUStream.exe --self-test
 
   # ---------------------------------------------------------------
   # 6.5 CONTEXT SERVER — startup knowledge base + MCP bridge
@@ -536,7 +580,7 @@ jobs:
       - name: Exercise provider accounts against Postgres
         env:
           TEST_POSTGRES_DSN: postgresql://postgres:ci-placeholder-not-a-secret@localhost:5432/postgres
-        run: python -m pytest orchestrator/tests/test_provider_accounts.py
+        run: python -m pytest orchestrator/tests/test_provider_accounts.py orchestrator/tests/test_live_sessions.py orchestrator/tests/test_billing.py
 
   # ---------------------------------------------------------------
   # 12. GATE — all checks must pass before merge
@@ -546,7 +590,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     if: always()
-    needs: [changes, contracts, orchestrator, provider-agent, web, python, docker, security, sbom, context-server, scripts, schema]
+    needs: [changes, contracts, orchestrator, provider-agent, web, python, python-windows, docker, security, sbom, context-server, scripts, schema]
     steps:
       - name: Report results
         run: |
@@ -556,6 +600,7 @@ jobs:
           echo "provider-agent=${{ needs.provider-agent.result }}"
           echo "web=${{ needs.web.result }}"
           echo "python=${{ needs.python.result }}"
+          echo "python-windows=${{ needs['python-windows'].result }}"
           echo "docker=${{ needs.docker.result }}"
           echo "security=${{ needs.security.result }}"
           echo "sbom=${{ needs.sbom.result }}"
@@ -565,7 +610,7 @@ jobs:
 
       - name: Fail if any required job failed or was cancelled
         run: |
-          JOBS="changes contracts orchestrator provider-agent web python docker security sbom context-server scripts schema"
+          JOBS="changes contracts orchestrator provider-agent web python python-windows docker security sbom context-server scripts schema"
           FAIL=0
           declare -A RESULTS=(
             [changes]="${{ needs.changes.result }}"
@@ -574,6 +619,7 @@ jobs:
             [provider-agent]="${{ needs.provider-agent.result }}"
             [web]="${{ needs.web.result }}"
             [python]="${{ needs.python.result }}"
+            [python-windows]="${{ needs['python-windows'].result }}"
             [docker]="${{ needs.docker.result }}"
             [security]="${{ needs.security.result }}"
             [sbom]="${{ needs.sbom.result }}"

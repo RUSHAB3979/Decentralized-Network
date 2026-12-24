@@ -294,6 +294,28 @@ class Bucket:
             extra_signed_headers=extra,
         )
 
+    def delete(self, key: str, timeout: float = 10.0) -> None:
+        """Remove one object. Succeeds when it was not there to begin with."""
+        url = presign(
+            method="DELETE",
+            host=self.host,
+            canonical_uri=self._canonical_uri(key),
+            region=self.region,
+            access_key=self.access_key,
+            secret_key=self.secret_key,
+            expires_in=60,
+            now=datetime.now(timezone.utc),
+            scheme=self.scheme,
+        )
+        try:
+            response = httpx.delete(url, timeout=timeout)
+        except httpx.RequestError as exc:
+            raise StorageError(f"bucket unreachable: {exc.__class__.__name__}: {exc}") from exc
+        # Anything else means the bytes may still be there, so it is never
+        # treated as done.
+        if response.status_code not in (200, 204, 404):
+            raise StorageError(f"bucket returned {response.status_code} for DELETE {key}")
+
     def head_prefix(self, key: str, length: int, timeout: float = 10.0) -> bytes:
         """The first `length` bytes of the object, or b'' if there are none.
 
@@ -439,6 +461,11 @@ def source_key(job_id: str) -> str:
     return f"renders/{job_id}/source.blend"
 
 
+def project_file_key(project_id: str, file_id: str) -> str:
+    """Outside `renders/`, so a rule that expires old jobs cannot take these."""
+    return f"projects/{project_id}/{file_id}"
+
+
 def frame_key(job_id: str, frame_number: int, output_format: str) -> str:
-    extension = "exr" if output_format == "exr" else "png"
+    extension = output_format if output_format in ("exr", "mp4") else "png"
     return f"renders/{job_id}/frames/{frame_number:06d}.{extension}"

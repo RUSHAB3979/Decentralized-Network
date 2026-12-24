@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
+import math
 import os
 import secrets
+import struct
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from uuid import uuid4
 from typing import Annotated
 
@@ -18,11 +23,42 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from orchestrator import auth
+from orchestrator import billing
 from orchestrator import db
+from orchestrator import deployments
 from orchestrator import inference
+from orchestrator import leases
+from orchestrator import ledger
 from orchestrator import limits
+from orchestrator import matching
+from orchestrator import occupancy
+from orchestrator import projects
+from orchestrator import quotes
+from orchestrator import reliability
+from orchestrator import sessions
 from orchestrator import storage
+from orchestrator.deps import (
+    authenticate_node as _authenticate_node,
+    authenticate_provider_session as _authenticate_provider_session,
+    authenticate_session as _authenticate_session,
+    bearer_digest as _bearer_digest,
+    claim_poll_interval_s,
+    client_key as _client_key,
+    disable_node_work as _disable_node_work,
+    max_frame_attempts,
+    node_credential as _node_credential,
+    rate_limit as _rate_limit,
+    record_provider_node_event as _record_provider_node_event,
+    render_storage as _render_storage,
+    require_render_enabled as _require_render_enabled,
+    ttl,
+    unauthorized as _unauthorized,
+    unavailable as _unavailable,
+    utcnow as _now,
+    verify_node_credential as _verify_node_credential,
+)
 from orchestrator.liveness import liveness
+from orchestrator.render_state import FRAME_STATUS_SQL as _FRAME_STATUS_SQL
 from orchestrator.models import (
     MAX_JOB_TRANSFER_BYTES,
     MAX_OUTPUT_BYTES,
@@ -39,6 +75,10 @@ from orchestrator.models import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ChatUsage,
+    EmbeddingItem,
+    EmbeddingRequest,
+    EmbeddingResponse,
+    EmbeddingUsage,
     EnrolmentKeyCreated,
     EnrolmentKeyView,
     HeartbeatRequest,
@@ -51,6 +91,7 @@ from orchestrator.models import (
     JobResultAccepted,
     JobResultRequest,
     LoginRequest,
+    MediaJobCreateRequest,
     ModelList,
     ModelView,
     NodeList,
@@ -66,7 +107,10 @@ from orchestrator.models import (
     RenderClaimResponse,
     RenderFrameOffer,
     RenderFrameView,
+    ProjectMediaRequest,
+    ProjectRenderRequest,
     RenderJobCreateRequest,
+    RenderOptions,
     RenderJobCreated,
     RenderJobList,
     RenderJobView,
@@ -76,6 +120,7 @@ from orchestrator.models import (
     SignupRequest,
     UsageSummary,
     UserView,
+    VideoFromFramesRequest,
 )
 
 load_dotenv()
@@ -89,21 +134,6 @@ def heartbeat_interval_s() -> int:
         return max(1, int(os.getenv("HEARTBEAT_SEC", "15")))
     except ValueError:
         return 15
-
-
-def ttl() -> timedelta:
-    """How long a node stays online after its last heartbeat.
-
-    Read per call rather than captured at import so the value can be changed
-    without a code change, and so tests can vary it. It must stay comfortably
-    larger than heartbeat_interval_s() -- if it ever drops below, every node
-    goes offline between heartbeats and the whole fleet flaps.
-    """
-    try:
-        ms = int(os.getenv("PROVIDER_TTL_MS", "120000"))
-    except ValueError:
-        ms = 120_000
-    return timedelta(milliseconds=max(1000, ms))
 
 
 def signups_open() -> bool:
@@ -160,6 +190,8 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="orchestrator", version=VERSION, lifespan=lifespan)
+for _feature in (sessions, leases, billing, quotes, matching, projects, deployments):
+    app.include_router(_feature.router)
 
 # The browser UI runs on a separate development origin. Keep the default list
 # local-only because the API can now create credentials and submit inference.
@@ -224,31 +256,6 @@ async def security_headers(request: Request, call_next):
         response.headers.setdefault("Content-Security-Policy", _API_CSP)
 
     return response
-
-
-def _now() -> datetime:
-    """Server time, always timezone-aware.
-
-    Naive datetimes compared against TIMESTAMPTZ values are the classic way a
-    staleness check silently goes wrong by exactly one timezone offset -- five
-    and a half hours here -- which is long enough that dead nodes read online
-    and nothing raises.
-    """
-    return datetime.now(timezone.utc)
-
-
-def _unavailable(exc: Exception) -> HTTPException:
-    """Turn a storage failure into a 503 the caller can act on.
-
-    503 rather than 500: the agent's heartbeat loop retries on 5xx, and this is
-    genuinely transient. The exception class is included because 'database is
-    unreachable' and 'DATABASE_URL is unset' are different problems for
-    whoever is reading the agent's log.
-    """
-    return HTTPException(
-        status_code=503,
-        detail=f"orchestrator storage unavailable: {exc.__class__.__name__}: {exc}",
-    )
 
 
 @app.get("/service")
@@ -348,17 +355,6 @@ def _upsert_node(cur: psycopg.Cursor, req: RegisterRequest, *, fresh_credential:
     return row
 
 
-def _disable_node_work(cur: psycopg.Cursor, node_id: str) -> None:
-    cur.execute(
-        """
-        UPDATE provider_nodes
-        SET accepts_work = FALSE, inference_eligible = FALSE, render_eligible = FALSE
-        WHERE node_id = %s
-        """,
-        (node_id,),
-    )
-
-
 @app.post("/providers/register", response_model=RegisterResponse, response_model_exclude_none=True)
 def register(req: RegisterRequest, authorization: str | None = Header(default=None)):
     """Refresh or recreate telemetry using the current enrolled credential."""
@@ -402,6 +398,10 @@ def heartbeat(
                         ollama_version      = %s,
                         local_models        = %s,
                         blender_version     = %s,
+                        render_device       = %s,
+                        session_profiles    = %s,
+                        session_encoder     = %s,
+                        model_space_mb      = %s,
                         last_heartbeat_at   = %s
                     WHERE node_id = %s
                     """,
@@ -416,6 +416,10 @@ def heartbeat(
                         m.ollama_version,
                         m.local_models,
                         m.blender_version,
+                        m.render_device,
+                        m.session_profiles,
+                        m.session_encoder,
+                        m.model_space_mb,
                         received,
                         req.node_id,
                     ),
@@ -585,65 +589,6 @@ def _visible_node(r: dict, now: datetime, window: timedelta, full_detail: bool) 
     )
 
 
-def _unauthorized(detail: str) -> HTTPException:
-    return HTTPException(
-        status_code=401,
-        detail=detail,
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-
-
-def trust_proxy_header() -> bool:
-    """Whether X-Forwarded-For may be believed when identifying a caller.
-
-    OFF BY DEFAULT, and the default is the safe one. If this process is reachable
-    directly, an attacker sets that header themselves and gets a fresh rate-limit
-    bucket for every request -- the limiter would be present, passing its tests,
-    and enforcing nothing.
-
-    It has to be switchable on because the opposite failure is just as real:
-    behind a proxy, every request arrives from the proxy's address, so all
-    callers share one bucket and the first person to fail five logins locks out
-    everybody. Neither default is correct everywhere, so the deployment says
-    which one it is. Render terminates TLS in front of this app, so production
-    sets it; a laptop does not.
-    """
-    return os.getenv("TRUST_PROXY_HEADER", "").strip().lower() in {"1", "true", "yes"}
-
-
-def _client_key(request: Request) -> str:
-    """A stable identifier for whoever is calling, for rate-limiting purposes.
-
-    Only ever used as a limiter key. It is not an identity and nothing is
-    authorised by it.
-    """
-    if trust_proxy_header():
-        forwarded = request.headers.get("x-forwarded-for", "")
-        # Leftmost entry is the original client; the rest are proxies. Both ends
-        # are attacker-influenced when the header is not trusted, which is why
-        # this branch is behind the flag above.
-        first = forwarded.split(",")[0].strip()
-        if first:
-            return first[:64]
-    client = request.client
-    return client.host if client else "unknown"
-
-
-def _rate_limit(limiter: limits.RateLimiter, key: str) -> None:
-    """Apply one limiter, converting a refusal into a 429 with Retry-After."""
-    try:
-        limiter.check(key)
-    except limits.RateLimited as exc:
-        raise HTTPException(
-            status_code=429,
-            detail=(
-                "too many attempts; wait before trying again. This limit exists "
-                "because verifying a password is deliberately expensive."
-            ),
-            headers={"Retry-After": str(exc.retry_after)},
-        ) from exc
-
-
 def _at_capacity(detail: str) -> HTTPException:
     """503 rather than a slow success.
 
@@ -808,15 +753,23 @@ def revoke_api_key(
 
 @app.get("/v1/models", response_model=ModelList)
 def list_inference_models(authorization: str | None = Header(default=None)):
-    _authenticate_api_key(authorization)
-    provider = _select_provider_for_model()
-    created = int(provider["registered_at"].timestamp())
-    return ModelList(
-        data=[
-            ModelView(id=model, created=created)
-            for model in (provider["local_models"] or [])
-        ]
-    )
+    api_key = _authenticate_api_key(authorization)
+    try:
+        with db.connect() as conn, conn.cursor() as cur:
+            own = {
+                row["model"]: int(row["created_at"].timestamp())
+                for row in deployments.ready_models(cur, api_key["user_id"])
+            }
+    except (db.NotConfigured, psycopg.Error, OSError) as exc:
+        raise _unavailable(exc) from exc
+    try:
+        provider = _select_provider_for_model()
+        shared = dict.fromkeys(provider["local_models"] or [], int(provider["registered_at"].timestamp()))
+    except HTTPException:
+        if not own:
+            raise
+        shared = {}
+    return ModelList(data=[ModelView(id=model, created=created) for model, created in {**shared, **own}.items()])
 
 
 def _finish_inference_request(
@@ -849,10 +802,9 @@ def _finish_inference_request(
     not fixable by arithmetic and need attested execution, which is the
     sandbox's problem and reserved under ADR 0002.
 
-    HAND-BUILT SEAM, unchanged: none of this is a bill. agent/core/meter.py
-    still raises NotImplementedError, and this function must not be mistaken for
-    it landing. What it does is stop the untrusted side of the marketplace from
-    being the sole author of the record.
+    None of this is a bill; _settle_inference writes the charge. What this does
+    is stop the untrusted side of the marketplace from being the sole author of
+    the record.
     """
     now = _now()
     try:
@@ -953,6 +905,10 @@ def chat_completions(
         ) from exc
 
 
+# Matches the largest max_tokens a request may ask for.
+DEFAULT_MAX_TOKENS = 4096
+
+
 def _dispatch_chat_completion(
     req: ChatCompletionRequest,
     api_key: dict,
@@ -972,59 +928,22 @@ def _dispatch_chat_completion(
     Callers reach this through chat_completions(), which has already refused
     streaming, authenticated the key, and taken a concurrency slot.
     """
-    provider = _select_provider_for_model(req.model)
-    request_id = f"chatcmpl-{uuid4().hex}"
-    job_id = f"job_{uuid4().hex}"
-    created = int(time.time())
-
     payload = {
         "model": req.model,
         "messages": [message.model_dump() for message in req.messages],
         "temperature": req.temperature,
         "max_tokens": req.max_tokens,
     }
-
-    try:
-        with db.connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO inference_requests (
-                        request_id, api_key_id, node_id, model, status
-                    ) VALUES (%s, %s, %s, %s, 'running')
-                    """,
-                    (request_id, api_key["key_id"], provider["node_id"], req.model),
-                )
-                # Same transaction as the audit row. If the job were inserted
-                # separately and that second write failed, there would be a
-                # request recorded as running that no agent will ever be offered
-                # -- it would sit at 'running' until someone read the table and
-                # wondered why.
-                cur.execute(
-                    """
-                    INSERT INTO inference_jobs (
-                        job_id, request_id, node_id, model, payload
-                    ) VALUES (%s, %s, %s, %s, %s)
-                    """,
-                    (job_id, request_id, provider["node_id"], req.model, Json(payload)),
-                )
-            conn.commit()
-    except (db.NotConfigured, psycopg.Error, OSError) as exc:
-        raise _unavailable(exc) from exc
-
-    result = _await_job(job_id, dispatch_wait_s())
-
-    if result["status"] != "completed":
-        raise HTTPException(
-            status_code=502,
-            detail=f"provider failed to run the request: {result['error_code'] or 'unknown'}",
-        )
+    if ledger.enforced() and req.max_tokens is None:
+        # An answer without a length limit has no most-it-can-cost to check.
+        payload["max_tokens"] = DEFAULT_MAX_TOKENS
+    request_id, result = _run_inference(api_key, "chatcmpl", payload)
 
     prompt_tokens = result["prompt_tokens"] or 0
     completion_tokens = result["completion_tokens"] or 0
     return ChatCompletionResponse(
         id=request_id,
-        created=created,
+        created=int(time.time()),
         model=req.model,
         choices=[
             ChatCompletionChoice(
@@ -1038,6 +957,96 @@ def _dispatch_chat_completion(
             total_tokens=prompt_tokens + completion_tokens,
         ),
     )
+
+
+@app.post("/v1/embeddings", response_model=EmbeddingResponse)
+def create_embeddings(req: EmbeddingRequest, authorization: str | None = Header(default=None)):
+    """Turn text into vectors on a provider's machine. OpenAI-compatible."""
+    api_key = _authenticate_api_key(authorization)
+    texts = [req.input] if isinstance(req.input, str) else req.input
+    payload = {"model": req.model, "task": "embed", "input": texts}
+    try:
+        with limits.inference_in_flight, limits.per_key_slot(api_key["key_id"]):
+            _request_id, result = _run_inference(api_key, "embd", payload)
+    except limits.AtCapacity as exc:
+        raise _at_capacity(f"the inference queue is full: {exc}. Retry shortly.") from exc
+    vectors = json.loads(result["result_content"])
+    if req.encoding_format == "base64":
+        vectors = [base64.b64encode(struct.pack(f"<{len(v)}f", *v)).decode() for v in vectors]
+    used = result["prompt_tokens"] or 0
+    return EmbeddingResponse(
+        data=[EmbeddingItem(index=n, embedding=vector) for n, vector in enumerate(vectors)],
+        model=req.model, usage=EmbeddingUsage(prompt_tokens=used, total_tokens=used),
+    )
+
+
+def _most_input_tokens(payload: dict) -> int:
+    """The most input tokens a request can be billed for.
+
+    A token covers at least one byte of text, plus a small allowance for the
+    chat template around each message.
+    """
+    texts = [m.get("content") or "" for m in payload.get("messages") or []] + list(payload.get("input") or [])
+    return sum(len(str(text).encode()) + 16 for text in texts) + 64
+
+
+def _run_inference(api_key: dict, prefix: str, payload: dict) -> tuple[str, dict]:
+    """Queue one request, wait for its result, and return both ids and result."""
+    model = payload["model"]
+    try:
+        with db.connect() as conn, conn.cursor() as cur:
+            own = deployments.for_request(cur, api_key["user_id"], model)
+    except (db.NotConfigured, psycopg.Error, OSError) as exc:
+        raise _unavailable(exc) from exc
+    provider = own or _select_provider_for_model(model)
+    request_id = f"{prefix}-{uuid4().hex}"
+    job_id = f"job_{uuid4().hex}"
+
+    try:
+        with db.connect() as conn:
+            with conn.cursor() as cur:
+                if ledger.enforced() and not own:
+                    ledger.settle_finished(cur, user_id=api_key["user_id"])
+                    most = 0
+                    for unit, count in (
+                        ("input_token", _most_input_tokens(payload)), ("output_token", payload.get("max_tokens") or 0)
+                    ):
+                        rate = ledger.price(cur, "inference", unit)
+                        most += ledger.amount(count, rate["amount_micros"], rate["per_units"])
+                    ledger.require(cur, api_key["user_id"], most, "this request")
+                cur.execute(
+                    """
+                    INSERT INTO inference_requests (
+                        request_id, api_key_id, node_id, model, status
+                    ) VALUES (%s, %s, %s, %s, 'running')
+                    """,
+                    (request_id, api_key["key_id"], provider["node_id"], model),
+                )
+                # Same transaction as the audit row. If the job were inserted
+                # separately and that second write failed, there would be a
+                # request recorded as running that no agent will ever be offered
+                # -- it would sit at 'running' until someone read the table and
+                # wondered why.
+                cur.execute(
+                    """
+                    INSERT INTO inference_jobs (
+                        job_id, request_id, node_id, model, payload, deployment_id
+                    ) VALUES (%s, %s, %s, %s, %s, %s)
+                    """,
+                    (job_id, request_id, provider["node_id"], model, Json(payload), own and own["deployment_id"]),
+                )
+            conn.commit()
+    except (db.NotConfigured, psycopg.Error, OSError) as exc:
+        raise _unavailable(exc) from exc
+
+    result = _await_job(job_id, dispatch_wait_s())
+
+    if result["status"] != "completed":
+        raise HTTPException(
+            status_code=502,
+            detail=f"provider failed to run the request: {result['error_code'] or 'unknown'}",
+        )
+    return request_id, result
 
 
 @app.get("/v1/usage", response_model=UsageSummary)
@@ -1080,49 +1089,6 @@ def inference_usage(authorization: str | None = Header(default=None)):
 # reaching the box from the right address was the same anonymous customer, and
 # keys had no owner. These endpoints give a key an owner.
 # ===========================================================================
-
-
-def _authenticate_session(authorization: str | None) -> dict:
-    """Resolve a login token to a user row, or raise 401.
-
-    Validity is derived from the row's own columns at read time
-    (`auth.session_is_valid`), never from a status column something else has to
-    keep current. A sweeper that marked sessions dead on a timer would, when it
-    died, leave every expired session working indefinitely with nothing raising
-    -- the same failure liveness.py exists to avoid, applied to logins.
-    """
-    try:
-        token = inference.bearer_token(authorization)
-    except ValueError as exc:
-        raise _unauthorized(str(exc)) from exc
-
-    now = _now()
-    try:
-        with db.connect() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT s.session_id, s.expires_at, s.revoked_at,
-                           u.user_id, u.email, u.display_name, u.created_at,
-                           u.render_enabled, u.is_operator
-                    FROM user_sessions s
-                    JOIN users u ON u.user_id = s.user_id
-                    WHERE s.token_hash = %s
-                    """,
-                    (auth.hash_token(token),),
-                )
-                row = cur.fetchone()
-    except (db.NotConfigured, psycopg.Error, OSError) as exc:
-        raise _unavailable(exc) from exc
-
-    # One message for "no such token", "expired" and "revoked". Distinguishing
-    # them tells an attacker holding a stale token that it was once real, which
-    # is information we gain nothing by giving away. Contrast with
-    # db.NotConfigured, where the distinction helps the operator and helps
-    # nobody else.
-    if not row or not auth.session_is_valid(row["expires_at"], row["revoked_at"], now):
-        raise _unauthorized("invalid or expired session")
-    return row
 
 
 def _user_view(row: dict) -> UserView:
@@ -1341,35 +1307,6 @@ def _provider_account_view(row: dict) -> ProviderAccountView:
         display_name=row["display_name"],
         created_at=row["created_at"],
     )
-
-
-def _bearer_digest(authorization: str | None) -> str:
-    try:
-        return auth.hash_token(inference.bearer_token(authorization))
-    except ValueError as exc:
-        raise _unauthorized(str(exc)) from exc
-
-
-def _authenticate_provider_session(authorization: str | None) -> dict:
-    token_hash = _bearer_digest(authorization)
-    try:
-        with db.connect() as conn, conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT p.provider_account_id, p.email, p.display_name,
-                       p.created_at, s.expires_at, s.revoked_at
-                FROM provider_sessions s
-                JOIN provider_accounts p ON p.provider_account_id = s.provider_account_id
-                WHERE s.token_hash = %s
-                """,
-                (token_hash,),
-            )
-            row = cur.fetchone()
-    except (db.NotConfigured, psycopg.Error, OSError) as exc:
-        raise _unavailable(exc) from exc
-    if not row or not auth.session_is_valid(row["expires_at"], row["revoked_at"], _now()):
-        raise _unauthorized("invalid or expired session")
-    return row
 
 
 def _start_provider_session(cur: psycopg.Cursor, account: dict) -> ProviderSessionCreated:
@@ -1594,7 +1531,9 @@ def list_owned_nodes(authorization: str | None = Header(default=None)):
                        COALESCE(n.ollama_reachable, FALSE) AS ollama_reachable,
                        COALESCE(n.accepts_work, FALSE) AS accepts_work,
                        COALESCE(n.inference_eligible, FALSE) AS inference_eligible,
-                       COALESCE(n.render_eligible, FALSE) AS render_eligible
+                       COALESCE(n.render_eligible, FALSE) AS render_eligible,
+                       COALESCE(n.session_eligible, FALSE) AS session_eligible,
+                       COALESCE(n.session_profiles, '{}') AS session_profiles, n.session_encoder
                 FROM provider_node_credentials c
                 LEFT JOIN provider_nodes n ON n.node_id = c.node_id
                 WHERE c.provider_account_id = %s
@@ -1603,10 +1542,16 @@ def list_owned_nodes(authorization: str | None = Header(default=None)):
                 (account["provider_account_id"],),
             )
             rows = cur.fetchall()
+            now, window = _now(), ttl()
+            return [
+                {
+                    **row, "liveness": liveness(row["last_heartbeat_at"], now, window),
+                    "resting_until": reliability.resting_until(cur, row["node_id"], now),
+                }
+                for row in rows
+            ]
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
         raise _unavailable(exc) from exc
-    now, window = _now(), ttl()
-    return [{**row, "liveness": liveness(row["last_heartbeat_at"], now, window)} for row in rows]
 
 
 @app.delete("/v1/provider/nodes/{node_id}", status_code=204, response_class=Response)
@@ -1635,18 +1580,6 @@ def revoke_owned_node(
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
         raise _unavailable(exc) from exc
     return Response(status_code=204)
-
-
-def _record_provider_node_event(
-    cur: psycopg.Cursor, node_id: str, provider_account_id: str, actor_id: str, event_type: str,
-) -> None:
-    cur.execute(
-        """
-        INSERT INTO provider_node_events (node_id, provider_account_id, actor_id, event_type)
-        VALUES (%s, %s, %s, %s)
-        """,
-        (node_id, provider_account_id, actor_id, event_type),
-    )
 
 
 @app.post("/v1/operator/providers/nodes/{node_id}/inference-approval", response_model=InferenceApprovalView)
@@ -1725,6 +1658,14 @@ def list_provider_jobs(authorization: str | None = Header(default=None)):
                      WHERE f.provider_account_id = %(account)s AND f.claimed_at IS NOT NULL
                      ORDER BY f.claimed_at DESC, f.frame_id
                      LIMIT 50)
+                    UNION ALL
+                    (SELECT session_id, 'session', node_id,
+                            CASE WHEN ended_at IS NULL THEN 'claimed' WHEN live_at IS NULL THEN 'failed' ELSE 'completed' END,
+                            claimed_at, ended_at, lease_expires_at, FALSE
+                     FROM live_sessions
+                     WHERE provider_account_id = %(account)s AND claimed_at IS NOT NULL
+                     ORDER BY claimed_at DESC, session_id
+                     LIMIT 50)
                 )
                 SELECT work_id, workload, node_id, claimed_at, completed_at,
                        CASE
@@ -1771,23 +1712,6 @@ def job_lease_s() -> int:
         return 180
 
 
-# How long an agent should wait between claim attempts when there is no work.
-# Sent to the agent rather than compiled into it, so the whole fleet's polling
-# rate can be changed without shipping a new desktop build.
-#
-# This endpoint answers immediately; it does not hold the request open. The
-# interval is therefore the floor on how long a queued job waits before anyone
-# picks it up, and also what stops an idle fleet from becoming a self-inflicted
-# denial of service. Three seconds is the compromise. Long-polling or
-# LISTEN/NOTIFY would beat it on both counts and needs a held connection per
-# waiting agent, which is a hosting decision rather than a code one.
-def claim_poll_interval_s() -> int:
-    try:
-        return max(1, int(os.getenv("CLAIM_POLL_INTERVAL_SEC", "3")))
-    except ValueError:
-        return 3
-
-
 # How long a customer's request waits for its job to come back before giving up.
 def dispatch_wait_s() -> float:
     try:
@@ -1796,64 +1720,11 @@ def dispatch_wait_s() -> float:
         return 120.0
 
 
-def _node_credential(cur: psycopg.Cursor, node_id: str) -> dict | None:
-    # Every owned-node claim holds this lock through the queue update. A
-    # credential change or revocation therefore has a defined order vs claims.
-    cur.execute(
-        """
-        SELECT provider_account_id, token_hash, issued_at, revoked_at
-        FROM provider_node_credentials WHERE node_id = %s FOR UPDATE
-        """,
-        (node_id,),
-    )
-    return cur.fetchone()
-
-
-def _verify_node_credential(credential: dict | None, digest: str) -> None:
-    if (
-        not credential
-        or credential["revoked_at"] is not None
-        or not secrets.compare_digest(credential["token_hash"], digest)
-    ):
-        raise _unauthorized("invalid node credential")
-
-
-def _authenticate_node(
-    cur: psycopg.Cursor,
-    node_id: str,
-    digest: str,
-    *,
-    telemetry_only: bool = False,
-) -> dict:
-    credential = _node_credential(cur, node_id)
-    if credential or not telemetry_only:
-        _verify_node_credential(credential, digest)
-
-    cur.execute(
-        """
-        SELECT node_token_hash, accepts_work, inference_eligible,
-               render_eligible, blender_version, ollama_reachable, last_heartbeat_at, local_models
-        FROM provider_nodes WHERE node_id = %s FOR UPDATE
-        """,
-        (node_id,),
-    )
-    row = cur.fetchone()
-    if credential and row is None:
-        raise HTTPException(status_code=404, detail="node telemetry missing; register again")
-    if not credential:
-        legacy_digest = row["node_token_hash"] if row else None
-        if not legacy_digest or not secrets.compare_digest(legacy_digest, digest):
-            raise _unauthorized("invalid node credential")
-    return {
-        **row,
-        "issued_at": credential["issued_at"] if credential else None,
-        "provider_account_id": credential["provider_account_id"] if credential else None,
-    }
-
-
 @app.post("/providers/work/claim", response_model=JobClaimResponse)
 def claim_work(
     node_id: str,
+    renews: bool = False,
+    embeds: bool = False,
     authorization: str | None = Header(default=None),
 ):
     """Hand this node at most one job, or nothing.
@@ -1875,12 +1746,19 @@ def claim_work(
             with conn.cursor() as cur:
                 node = _authenticate_node(cur, node_id, digest)
                 now = _now()
+                # A rented machine answers its customer and nobody else. It is
+                # not rested after failures either: they are that customer's
+                # requests, on a machine that customer is paying for.
+                deployment = occupancy.deployment_open(cur, node_id, now)
                 if not (
                     node["accepts_work"] and node["inference_eligible"] and node["ollama_reachable"]
                     and liveness(node["last_heartbeat_at"], now, ttl()) == "online"
+                    # One GPU, one workload: a live session has the machine to itself.
+                    and not occupancy.session_open(cur, node_id)
+                    and (deployment or not reliability.resting_until(cur, node_id, now))
                 ):
                     return JobClaimResponse(job=None, poll_interval_s=interval)
-                lease_until = now + timedelta(seconds=job_lease_s())
+                lease_until = now + (leases.RENEWABLE if renews else timedelta(seconds=job_lease_s()))
                 cur.execute(
                     """
                     UPDATE inference_jobs SET
@@ -1892,8 +1770,12 @@ def claim_work(
                     WHERE job_id IN (
                         SELECT job_id FROM inference_jobs
                         WHERE created_at >= %(issued_at)s
+                          AND deployment_id IS NOT DISTINCT FROM %(deployment)s::text
                           AND (
-                              (status = 'queued' AND model = ANY(%(models)s::text[]))
+                              (status = 'queued' AND (model = ANY(%(models)s::text[]) OR deployment_id IS NOT NULL)
+                               -- An agent that predates embeddings would run
+                               -- one as a chat with no messages.
+                               AND (%(embeds)s OR payload->>'task' IS DISTINCT FROM 'embed'))
                               OR (status = 'claimed' AND node_id = %(node_id)s
                                   AND lease_expires_at < %(now)s)
                           )
@@ -1910,6 +1792,8 @@ def claim_work(
                         "lease_until": lease_until,
                         "issued_at": node["issued_at"],
                         "models": node["local_models"] or [],
+                        "embeds": embeds,
+                        "deployment": deployment,
                     },
                 )
                 row = cur.fetchone()
@@ -1931,6 +1815,7 @@ def claim_work(
             model=row["model"],
             payload=JobPayload(**row["payload"]),
             lease_expires_at=row["lease_expires_at"],
+            expires_in_s=(lease_until - now).total_seconds(),
         ),
         poll_interval_s=interval,
     )
@@ -1952,11 +1837,8 @@ def submit_work_result(
     second, a retried submission could overwrite a completed answer with a
     failure.
 
-    HAND-BUILT SEAM: token counts are stored as evidence of what the runtime
-    reported. They are not a bill. Converting them into an amount owed is
-    metering, which is hand-built under ADR 0002 and lives in
-    agent/core/meter.py -- still NotImplementedError. Nothing here should be
-    read as a settled figure.
+    Token counts are stored as evidence of what the runtime reported. What is
+    owed is worked out by _settle_inference, which caps them.
     """
     digest = _bearer_digest(authorization)
     now = _now()
@@ -1980,7 +1862,7 @@ def submit_work_result(
                     WHERE job_id = %s
                       AND node_id = %s
                       AND status = 'claimed' AND claimed_at >= %s
-                    RETURNING request_id
+                    RETURNING job_id, request_id, payload, provider_account_id, deployment_id
                     """,
                     (
                         terminal,
@@ -1997,6 +1879,16 @@ def submit_work_result(
                     ),
                 )
                 row = cur.fetchone()
+                if row and terminal == "completed" and row["payload"].get("task") == "embed":
+                    usable = _usable_vectors(row["payload"], req.embeddings)
+                    terminal = "completed" if usable else "failed"
+                    cur.execute(
+                        "UPDATE inference_jobs SET status = %s, result_content = %s, error_code = %s WHERE job_id = %s",
+                        (terminal, json.dumps(req.embeddings) if usable else "", None if usable else "bad_vectors", job_id),
+                    )
+                # On a rented machine the time is what is charged for.
+                if row and terminal == "completed" and not row["deployment_id"]:
+                    _settle_inference(cur, row, req)
             conn.commit()
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
         raise _unavailable(exc) from exc
@@ -2020,6 +1912,47 @@ def submit_work_result(
         error_code=req.error_code,
     )
     return JobResultAccepted(job_id=job_id, status=terminal)
+
+
+def _settle_inference(cur: psycopg.Cursor, job: dict, req: JobResultRequest) -> None:
+    """Charge for one answer, in the transaction that accepts it.
+
+    The provider counts the tokens and the provider is paid by the token, so
+    its numbers are capped by something it does not control: a token covers at
+    least one byte of text. It can be billed for no more output tokens than the
+    bytes it returned, and no more input tokens than the bytes the customer
+    sent plus a small allowance for the chat template. This stops invented
+    usage. It does not prove which model ran.
+    """
+    cur.execute(
+        """
+        SELECT k.user_id FROM inference_requests r JOIN marketplace_api_keys k ON k.key_id = r.api_key_id
+        WHERE r.request_id = %s
+        """,
+        (job["request_id"],),
+    )
+    owner = cur.fetchone()
+    if not owner or not owner["user_id"]:
+        return
+    units = [("input_token", min(req.prompt_tokens, _most_input_tokens(job["payload"])))]
+    if job["payload"].get("task") != "embed":
+        units.append(("output_token", min(req.completion_tokens, len(req.content.encode()))))
+    ledger.settle(
+        cur, "inference", job["job_id"], user_id=owner["user_id"], provider_account_id=job["provider_account_id"],
+        lines=[(unit, count, ledger.price(cur, "inference", unit)) for unit, count in units],
+    )
+
+
+def _usable_vectors(payload: dict, vectors: list[list[float]] | None) -> bool:
+    """One finite vector per input, all the same length.
+
+    Fewer vectors than inputs would silently pair a customer's texts with the
+    wrong vectors, and nothing downstream could tell.
+    """
+    if not vectors or len(vectors) != len(payload.get("input") or []):
+        return False
+    size = len(vectors[0])
+    return 0 < size <= 8192 and all(len(v) == size and all(math.isfinite(x) for x in v) for v in vectors)
 
 
 def _select_provider_for_model(model: str | None = None) -> dict:
@@ -2057,8 +1990,12 @@ def _select_provider_for_model(model: str | None = None) -> dict:
                       AND accepts_work = TRUE
                       AND ollama_reachable = TRUE
                       AND last_heartbeat_at IS NOT NULL
+                      -- Rented to one customer, so it answers nobody else.
+                      AND NOT EXISTS (SELECT 1 FROM deployment_hosts h WHERE h.node_id = n.node_id
+                          AND h.ended_at IS NULL AND h.lease_expires_at > %s)
                     ORDER BY last_heartbeat_at DESC
-                    """
+                    """,
+                    (now,),
                 )
                 rows = cur.fetchall()
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
@@ -2087,6 +2024,31 @@ def _select_provider_for_model(model: str | None = None) -> dict:
         status_code=404,
         detail=f"model {model!r} is not installed on any online provider",
     )
+
+
+def _abandon_job(job_id: str) -> bool:
+    """Cancel a job nobody is waiting for. False if it has already finished.
+
+    Without this a job outlives its request: a provider would still run it and
+    the customer would be charged for an answer that was never delivered. One
+    UPDATE decides, on the row the result has to update too, so an answer is
+    either delivered and billed or neither.
+    """
+    try:
+        with db.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE inference_jobs SET status = 'failed', error_code = 'request_timed_out', completed_at = %s
+                WHERE job_id = %s AND status IN ('queued', 'claimed') RETURNING request_id
+                """,
+                (_now(), job_id),
+            )
+            row = cur.fetchone()
+    except (db.NotConfigured, psycopg.Error, OSError) as exc:
+        raise _unavailable(exc) from exc
+    if row:
+        _finish_inference_request(row["request_id"], status_value="failed", error_code="request_timed_out")
+    return row is not None
 
 
 def _await_job(job_id: str, deadline_s: float) -> dict:
@@ -2125,12 +2087,13 @@ def _await_job(job_id: str, deadline_s: float) -> dict:
             return row
 
         if time.monotonic() - started >= deadline_s:
+            if not _abandon_job(job_id):
+                # It finished between the read above and the attempt to close
+                # it. The answer exists and is billed, so go round and return it.
+                continue
             raise HTTPException(
                 status_code=504,
-                detail=(
-                    "provider did not return a result in time; "
-                    "the job stays queued and may still complete"
-                ),
+                detail="provider did not return a result in time; the request was cancelled and not charged",
             )
 
         time.sleep(delay)
@@ -2215,14 +2178,6 @@ def render_download_ttl_s() -> int:
 # nothing raises, and every provider burns GPU time on the same poisoned frame.
 # Three attempts distinguishes "this machine had a bad moment" from "this frame
 # cannot be rendered".
-def max_frame_attempts() -> int:
-    try:
-        return max(1, int(os.getenv("RENDER_MAX_ATTEMPTS", "3")))
-    except ValueError:
-        return 3
-
-
-
 def _version_series(version: str) -> str:
     """"4.3.2" -> "4.3". The unit a Blender job is actually specified in.
 
@@ -2249,66 +2204,6 @@ def _version_series(version: str) -> str:
     if len(parts) < 2:
         return version
     return f"{parts[0]}.{parts[1]}"
-
-
-def _render_storage():
-    """The bucket, or a 503 that names the missing variable.
-
-    StorageNotConfigured is turned into 503 rather than 500 for the same reason
-    db.NotConfigured is: the request is not malformed and the caller did nothing
-    wrong. Somebody has not finished setting the deployment up, and the message
-    has to say which variable so that person can act on it.
-    """
-    try:
-        return storage.bucket()
-    except storage.StorageNotConfigured as exc:
-        raise HTTPException(
-            status_code=503,
-            detail=f"render storage is not configured: {exc}",
-        ) from exc
-
-
-def _require_render_enabled(user_row: dict) -> None:
-    """The customer half of the gate.
-
-    403 with an explicit reason rather than pretending the feature does not
-    exist. During the pilot this is expected to be the common answer, and a
-    customer who hits it needs to know it is a deliberate restriction and not a
-    fault.
-    """
-    if not user_row.get("render_enabled"):
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "rendering is limited to accounts enabled for the pilot. "
-                "A .blend file can execute embedded code on the provider's "
-                "machine, and the sandbox that would contain it is not built "
-                "yet, so render jobs run only on hardware whose owner has "
-                "explicitly opted in."
-            ),
-        )
-
-
-# The derived status of one frame, as a SQL expression.
-#
-# DERIVED, NEVER SWEPT -- the rule this schema has now applied four times. A
-# frame whose lease has lapsed is claimable again the instant the lease passes,
-# with no background task involved, because a background task that dies leaves
-# every in-flight frame stuck in `claimed` forever and nothing raises.
-#
-# The `attempts >= max` arm is what stops that same derivation from stranding a
-# poisoned frame in a permanent "about to be retried" state: once it has used
-# its attempts it reads as failed, which is both true and terminal, and the job
-# containing it can finish.
-_FRAME_STATUS_SQL = """
-    CASE
-        WHEN f.status = 'completed' THEN 'completed'
-        WHEN f.status = 'failed' THEN 'failed'
-        WHEN f.status = 'claimed' AND f.lease_expires_at > %(now)s THEN 'running'
-        WHEN f.attempts >= %(max_attempts)s THEN 'failed'
-        ELSE 'queued'
-    END
-"""
 
 
 def _derive_job_status(job_row: dict, counts: dict) -> str:
@@ -2369,6 +2264,11 @@ def _render_job_view(job_row: dict, counts: dict, frames: list | None = None) ->
         frame_start=job_row["frame_start"],
         frame_end=job_row["frame_end"],
         output_format=job_row["output_format"],
+        preset=job_row["preset"],
+        frames_job_id=job_row["frames_job_id"],
+        min_vram_mb=job_row["min_vram_mb"],
+        project_id=job_row["project_id"],
+        source_name=job_row["source_name"],
         frame_count=counts["total"] or (job_row["frame_end"] - job_row["frame_start"] + 1),
         frames_completed=counts["completed"],
         frames_failed=counts["failed"],
@@ -2399,9 +2299,14 @@ def _load_render_job(cur, job_id: str, user_id: str) -> dict:
         SELECT job_id, user_id, status, blender_version, engine,
                frame_start, frame_end, output_format, source_object_key,
                source_bytes, declared_source_bytes, spending_limit_usd, error_code,
-               created_at, uploaded_at, cancelled_at
-        FROM render_jobs
+               created_at, uploaded_at, cancelled_at, preset, frames_job_id, min_vram_mb,
+               project_id, request_hash,
+               (SELECT NULLIF(x.name, '') FROM project_files x WHERE x.file_id = source_file_id) AS source_name
+        FROM render_jobs j
         WHERE job_id = %s AND user_id = %s
+          -- A job goes away with its project, from the moment deletion starts.
+          AND NOT EXISTS (SELECT 1 FROM projects p
+              WHERE p.project_id = j.project_id AND p.delete_requested_at IS NOT NULL)
         """,
         (job_id, user_id),
     )
@@ -2436,6 +2341,212 @@ def create_render_job(
     the bucket and should re-declare via POST /v1/render/jobs/{id}/upload-url,
     which re-signs against the same stored figure.
     """
+    return _create_job(req, authorization)
+
+
+@app.post("/v1/media/jobs", response_model=RenderJobCreated, status_code=202)
+def create_media_job(req: MediaJobCreateRequest, authorization: str | None = Header(default=None)):
+    """Convert a video. After this call it is a render job like any other."""
+    return _create_job(
+        RenderJobCreateRequest.model_construct(
+            blender_version="", engine="ffmpeg", frame_start=1, frame_end=1, output_format="mp4",
+            source_bytes=req.source_bytes, spending_limit_usd=req.spending_limit_usd,
+        ),
+        authorization, preset=req.preset,
+    )
+
+
+# An hour for up to MAX_SOURCE_BYTES of frames needs about 5 Mbit/s.
+FRAME_LINK_TTL_S = 3600
+
+
+@app.post("/v1/render/jobs/{job_id}/video", response_model=RenderJobView, status_code=202)
+def create_video_from_frames(
+    job_id: str, req: VideoFromFramesRequest, authorization: str | None = Header(default=None)
+):
+    """Join a finished PNG render into one MP4.
+
+    There is nothing to upload, so the job is queued at once. Asking again for
+    the same speed returns the video that is waiting, running or done, because
+    a second one would be charged a second time. A failed one can be retried.
+    """
+    user = _authenticate_session(authorization)
+    _require_render_enabled(user)
+    _render_storage()
+    now = _now()
+    preset = f"join-{req.fps}"
+    try:
+        with db.connect() as conn, conn.cursor() as cur:
+            # Two clicks wait for each other here, so the second sees the first.
+            cur.execute("SELECT 1 FROM users WHERE user_id = %s FOR UPDATE", (user["user_id"],))
+            source = _load_render_job(cur, job_id, user["user_id"])
+            if source["output_format"] != "png" or source["engine"] == "ffmpeg":
+                raise HTTPException(status_code=409, detail="only a PNG render can be joined into a video")
+            # Every frame, not most of them: a gap would only show as a jump.
+            if _derive_job_status(source, _frame_counts(cur, job_id, now)) != "completed":
+                raise HTTPException(status_code=409, detail="wait until every frame of the render is finished")
+
+            cur.execute(
+                """
+                SELECT job_id FROM render_jobs WHERE frames_job_id = %s AND preset = %s AND user_id = %s
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (job_id, preset, user["user_id"]),
+            )
+            earlier = cur.fetchone()
+            if earlier:
+                made = _load_render_job(cur, earlier["job_id"], user["user_id"])
+                counts = _frame_counts(cur, made["job_id"], now)
+                if _derive_job_status(made, counts) not in ("failed", "cancelled"):
+                    return _render_job_view(made, counts)
+
+            cur.execute(
+                "SELECT COALESCE(SUM(output_bytes), 0)::bigint AS size FROM render_frames WHERE job_id = %s", (job_id,)
+            )
+            size = cur.fetchone()["size"]
+            if size > MAX_SOURCE_BYTES:
+                raise HTTPException(
+                    status_code=413, detail=f"the frames are {size} bytes together; the limit is {MAX_SOURCE_BYTES}"
+                )
+            _require_render_credit(cur, user["user_id"], req.spending_limit_usd)
+            video_id = uuid4().hex
+            cur.execute(
+                """
+                INSERT INTO render_jobs (job_id, user_id, status, blender_version, engine, frame_start, frame_end,
+                    output_format, source_object_key, source_bytes, spending_limit_usd, created_at, uploaded_at,
+                    preset, frames_job_id, project_id)
+                VALUES (%s, %s, 'queued', '', 'ffmpeg', 1, 1, 'mp4', %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (video_id, user["user_id"], source["source_object_key"], size, req.spending_limit_usd, now, now,
+                 preset, job_id, source["project_id"]),
+            )
+            cur.execute(
+                "INSERT INTO render_frames (frame_id, job_id, frame_number, created_at) VALUES (%s, %s, 1, %s)",
+                (uuid4().hex, video_id, now),
+            )
+            made = _load_render_job(cur, video_id, user["user_id"])
+            return _render_job_view(made, _frame_counts(cur, video_id, now))
+    except (db.NotConfigured, psycopg.Error, OSError) as exc:
+        raise _unavailable(exc) from exc
+
+
+def _require_render_credit(cur: psycopg.Cursor, user_id: str, limit_usd) -> None:
+    """Refuse a job whose spending limit is more than the customer has left."""
+    if not ledger.enforced():
+        return
+    if limit_usd is None:
+        raise HTTPException(status_code=422, detail="set a spending limit for this job")
+    ledger.settle_finished(cur, user_id=user_id)
+    ledger.require(cur, user_id, round(float(limit_usd) * 1_000_000), "that spending limit")
+
+
+@app.post("/v1/project-files/{file_id}/render", response_model=RenderJobView, status_code=202)
+def render_project_file(
+    file_id: projects.FileId, req: ProjectRenderRequest, authorization: str | None = Header(default=None)
+):
+    """Render a stored Blender project. There is nothing to upload, so it is queued at once."""
+    return _job_from_file(file_id, req, "blend", req, None, authorization)
+
+
+@app.post("/v1/project-files/{file_id}/convert", response_model=RenderJobView, status_code=202)
+def convert_project_file(
+    file_id: projects.FileId, req: ProjectMediaRequest, authorization: str | None = Header(default=None)
+):
+    """Convert a stored video. Queued at once."""
+    options = RenderOptions.model_construct(
+        blender_version="", engine="ffmpeg", frame_start=1, frame_end=1, output_format="mp4",
+        spending_limit_usd=req.spending_limit_usd,
+    )
+    return _job_from_file(file_id, req, "video", options, req.preset, authorization)
+
+
+def _job_from_file(
+    file_id: str, req: ProjectRenderRequest | ProjectMediaRequest, kind: str, options: RenderOptions,
+    preset: str | None, authorization: str | None,
+) -> RenderJobView:
+    user = _authenticate_session(authorization)
+    _require_render_enabled(user)
+    bucket = _render_storage()
+    user_id, now, job_id = user["user_id"], _now(), uuid4().hex
+    asked = hashlib.sha256(f"{file_id}:{req.model_dump_json()}".encode()).hexdigest()
+
+    def repeated(cur: psycopg.Cursor) -> RenderJobView | None:
+        cur.execute(
+            "SELECT job_id FROM render_jobs WHERE user_id = %s AND request_id = %s", (user_id, req.request_id)
+        )
+        found = cur.fetchone()
+        if not found:
+            return None
+        job = _load_render_job(cur, found["job_id"], user_id)
+        if job["request_hash"] != asked:
+            raise HTTPException(status_code=409, detail="that request_id was already used for a different job")
+        return _render_job_view(job, _frame_counts(cur, job["job_id"], now))
+
+    try:
+        with db.connect() as conn, conn.cursor() as cur:
+            if done := repeated(cur):
+                return done
+            file = projects.usable_file(cur, file_id, user_id, kind)
+        projects.check_stored(bucket, file)
+        with db.connect() as conn, conn.cursor() as cur:
+            projects.lock_customer(cur, user_id)
+            # Both answers may have changed while storage was asked.
+            if done := repeated(cur):
+                return done
+            file = projects.usable_file(cur, file_id, user_id, kind)
+            limit = _job_limit(cur, options, user_id, now)
+            _insert_job(
+                cur, job_id=job_id, user_id=user_id, req=options, key=file["object_key"], source_bytes=file["bytes"],
+                limit=limit, now=now, preset=preset, project_id=file["project_id"], file_id=file_id,
+                request_id=req.request_id, request_hash=asked,
+            )
+            _queue_frames(cur, _load_render_job(cur, job_id, user_id), file["bytes"], now)
+            return _render_job_view(_load_render_job(cur, job_id, user_id), _frame_counts(cur, job_id, now))
+    except psycopg.errors.UniqueViolation as exc:
+        raise HTTPException(
+            status_code=409, detail="that quote was already used; look for the job in your list"
+        ) from exc
+    except (db.NotConfigured, psycopg.Error, OSError) as exc:
+        raise _unavailable(exc) from exc
+
+
+def _job_limit(cur: psycopg.Cursor, req: RenderOptions, user_id: str, now: datetime) -> float | None:
+    """The most this job may cost, after its quote and the customer's credit."""
+    limit = req.spending_limit_usd
+    if req.quote_id:
+        quote = quotes.take(cur, req.quote_id, user_id, req.frame_end - req.frame_start + 1, now)
+        most = quote["max_micros"] / 1_000_000
+        limit = most if limit is None else min(limit, most)
+    _require_render_credit(cur, user_id, limit)
+    return limit
+
+
+def _insert_job(
+    cur: psycopg.Cursor, *, job_id: str, user_id: str, req: RenderOptions, key: str, source_bytes: int,
+    limit: float | None, now: datetime, preset: str | None, project_id: str | None = None,
+    file_id: str | None = None, request_id: str | None = None, request_hash: str | None = None,
+) -> None:
+    cur.execute(
+        """
+        INSERT INTO render_jobs (
+            job_id, user_id, status, blender_version, engine, frame_start, frame_end, output_format,
+            source_object_key, declared_source_bytes, spending_limit_usd, created_at, preset, quote_id,
+            min_vram_mb, project_id, source_file_id, request_id, request_hash
+        ) VALUES (
+            %s, %s, 'awaiting_upload', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+        )
+        """,
+        (
+            job_id, user_id, req.blender_version, req.engine, req.frame_start, req.frame_end, req.output_format,
+            key, source_bytes, limit, now, preset, req.quote_id,
+            req.min_vram_mb, project_id, file_id, request_id, request_hash,
+        ),
+    )
+
+
+def _create_job(
+    req: RenderJobCreateRequest, authorization: str | None, preset: str | None = None
+) -> RenderJobCreated:
     user = _authenticate_session(authorization)
     _require_render_enabled(user)
     bucket = _render_storage()
@@ -2455,32 +2566,17 @@ def create_render_job(
     try:
         with db.connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO render_jobs (
-                        job_id, user_id, status, blender_version, engine,
-                        frame_start, frame_end, output_format,
-                        source_object_key, declared_source_bytes,
-                        spending_limit_usd, created_at
-                    ) VALUES (
-                        %s, %s, 'awaiting_upload', %s, %s, %s, %s, %s, %s, %s, %s, %s
-                    )
-                    """,
-                    (
-                        job_id,
-                        user["user_id"],
-                        req.blender_version,
-                        req.engine,
-                        req.frame_start,
-                        req.frame_end,
-                        req.output_format,
-                        key,
-                        req.source_bytes,
-                        req.spending_limit_usd,
-                        now,
-                    ),
+                limit = _job_limit(cur, req, user["user_id"], now)
+                _insert_job(
+                    cur, job_id=job_id, user_id=user["user_id"], req=req, key=key,
+                    source_bytes=req.source_bytes, limit=limit, now=now, preset=preset,
                 )
             conn.commit()
+    except psycopg.errors.UniqueViolation as exc:
+        # The only unique value a customer can repeat here is the quote.
+        raise HTTPException(
+            status_code=409, detail="that quote was already used; look for the job in your list"
+        ) from exc
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
         raise _unavailable(exc) from exc
 
@@ -2491,7 +2587,6 @@ def create_render_job(
         upload_url=upload_url,
         upload_expires_at=now + timedelta(seconds=ttl),
     )
-
 
 
 @app.post("/v1/render/jobs/{job_id}/upload-url", response_model=RenderJobCreated)
@@ -2564,6 +2659,68 @@ def reissue_render_upload_url(
         upload_url=upload_url,
         upload_expires_at=now + timedelta(seconds=ttl),
     )
+
+
+def _queue_frames(cur: psycopg.Cursor, job: dict, size: int, now: datetime) -> None:
+    """Turn a job whose file is in storage into work: one row per frame."""
+    # THE PRODUCT OF TWO LIMITS IS A THIRD LIMIT, and it was
+    # the one nobody wrote down. A provider re-downloads the
+    # whole .blend for every frame it renders, so this job's
+    # real cost in bandwidth is the source size multiplied by
+    # the frame count. MAX_SOURCE_BYTES (2 GiB) and
+    # MAX_FRAMES_PER_JOB (2,000) are each defensible alone and
+    # multiply out to roughly four terabytes of provider
+    # bandwidth from one submission -- before a single retry.
+    #
+    # Checked here because this is the first moment both
+    # numbers are known and true: the frame range came in at
+    # submission, and the real size only exists after the HEAD.
+    frame_count = job["frame_end"] - job["frame_start"] + 1
+    transfer = size * frame_count
+    if transfer > MAX_JOB_TRANSFER_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"this job would move {transfer} bytes of source "
+                f"data ({size} bytes x {frame_count} frames), over "
+                f"the {MAX_JOB_TRANSFER_BYTES}-byte limit for one "
+                "job. Render fewer frames per job, or reduce the "
+                "scene file. The job was not queued."
+            ),
+        )
+
+    # Checked again now, when the credit becomes promised to
+    # this job. The lock stops two uploads confirmed together
+    # from both being promised the same credit.
+    cur.execute("SELECT 1 FROM users WHERE user_id = %s FOR UPDATE", (job["user_id"],))
+    _require_render_credit(cur, job["user_id"], job["spending_limit_usd"])
+
+    # Fan out. One row per frame, inclusive of both ends --
+    # Blender's -f is inclusive and a customer asking for 1 to
+    # 24 means 24 frames, not 23.
+    frames = [
+        (uuid4().hex, job["job_id"], number, now)
+        for number in range(job["frame_start"], job["frame_end"] + 1)
+    ]
+    cur.executemany(
+        """
+        INSERT INTO render_frames (frame_id, job_id, frame_number, created_at)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (job_id, frame_number) DO NOTHING
+        """,
+        frames,
+    )
+    cur.execute(
+        """
+        UPDATE render_jobs
+        SET status = 'queued', source_bytes = %s, uploaded_at = %s
+        WHERE job_id = %s AND status = 'awaiting_upload'
+        """,
+        (size, now, job["job_id"]),
+    )
+    job["status"] = "queued"
+    job["source_bytes"] = size
+    job["uploaded_at"] = now
 
 
 @app.post("/v1/render/jobs/{job_id}/uploaded", response_model=RenderJobView)
@@ -2645,58 +2802,7 @@ def confirm_render_upload(
                             ),
                         )
 
-                    # THE PRODUCT OF TWO LIMITS IS A THIRD LIMIT, and it was
-                    # the one nobody wrote down. A provider re-downloads the
-                    # whole .blend for every frame it renders, so this job's
-                    # real cost in bandwidth is the source size multiplied by
-                    # the frame count. MAX_SOURCE_BYTES (2 GiB) and
-                    # MAX_FRAMES_PER_JOB (2,000) are each defensible alone and
-                    # multiply out to roughly four terabytes of provider
-                    # bandwidth from one submission -- before a single retry.
-                    #
-                    # Checked here because this is the first moment both
-                    # numbers are known and true: the frame range came in at
-                    # submission, and the real size only exists after the HEAD.
-                    frame_count = job["frame_end"] - job["frame_start"] + 1
-                    transfer = size * frame_count
-                    if transfer > MAX_JOB_TRANSFER_BYTES:
-                        raise HTTPException(
-                            status_code=413,
-                            detail=(
-                                f"this job would move {transfer} bytes of source "
-                                f"data ({size} bytes x {frame_count} frames), over "
-                                f"the {MAX_JOB_TRANSFER_BYTES}-byte limit for one "
-                                "job. Render fewer frames per job, or reduce the "
-                                "scene file. The job was not queued."
-                            ),
-                        )
-
-                    # Fan out. One row per frame, inclusive of both ends --
-                    # Blender's -f is inclusive and a customer asking for 1 to
-                    # 24 means 24 frames, not 23.
-                    frames = [
-                        (uuid4().hex, job_id, number, now)
-                        for number in range(job["frame_start"], job["frame_end"] + 1)
-                    ]
-                    cur.executemany(
-                        """
-                        INSERT INTO render_frames (frame_id, job_id, frame_number, created_at)
-                        VALUES (%s, %s, %s, %s)
-                        ON CONFLICT (job_id, frame_number) DO NOTHING
-                        """,
-                        frames,
-                    )
-                    cur.execute(
-                        """
-                        UPDATE render_jobs
-                        SET status = 'queued', source_bytes = %s, uploaded_at = %s
-                        WHERE job_id = %s AND status = 'awaiting_upload'
-                        """,
-                        (size, now, job_id),
-                    )
-                    job["status"] = "queued"
-                    job["source_bytes"] = size
-                    job["uploaded_at"] = now
+                    _queue_frames(cur, job, size, now)
 
                 counts = _frame_counts(cur, job_id, now)
             conn.commit()
@@ -2709,8 +2815,8 @@ def confirm_render_upload(
 
 
 @app.get("/v1/render/jobs", response_model=RenderJobList)
-def list_render_jobs(authorization: str | None = Header(default=None)):
-    """This customer's jobs, newest first. No frame detail.
+def list_render_jobs(project_id: str | None = None, authorization: str | None = Header(default=None)):
+    """This customer's jobs, newest first, or only one project's. No frame detail.
 
     Returning every frame of every job here would be a megabyte of JSON to draw
     a progress bar; the counts are computed in the database instead.
@@ -2726,7 +2832,9 @@ def list_render_jobs(authorization: str | None = Header(default=None)):
                     SELECT j.job_id, j.status, j.blender_version, j.engine,
                            j.frame_start, j.frame_end, j.output_format,
                            j.source_bytes, j.spending_limit_usd, j.error_code,
-                           j.created_at, j.uploaded_at,
+                           j.created_at, j.uploaded_at, j.preset, j.frames_job_id, j.min_vram_mb, j.project_id,
+                           (SELECT NULLIF(x.name, '') FROM project_files x
+                             WHERE x.file_id = j.source_file_id) AS source_name,
                            COUNT(f.frame_id) AS total,
                            COUNT(f.frame_id) FILTER (WHERE {_FRAME_STATUS_SQL} = 'completed') AS completed,
                            COUNT(f.frame_id) FILTER (WHERE {_FRAME_STATUS_SQL} = 'failed') AS failed,
@@ -2734,12 +2842,16 @@ def list_render_jobs(authorization: str | None = Header(default=None)):
                     FROM render_jobs j
                     LEFT JOIN render_frames f ON f.job_id = j.job_id
                     WHERE j.user_id = %(user_id)s
+                      AND (%(project)s::text IS NULL OR j.project_id = %(project)s)
+                      AND NOT EXISTS (SELECT 1 FROM projects p
+                          WHERE p.project_id = j.project_id AND p.delete_requested_at IS NOT NULL)
                     GROUP BY j.job_id
                     ORDER BY j.created_at DESC
                     LIMIT 200
                     """,
                     {
                         "user_id": user["user_id"],
+                        "project": project_id,
                         "now": now,
                         "max_attempts": max_frame_attempts(),
                     },
@@ -2796,6 +2908,11 @@ def get_render_job(job_id: str, authorization: str | None = Header(default=None)
                 )
                 frame_rows = cur.fetchall()
                 counts = _frame_counts(cur, job_id, now)
+                machines = None
+                if job["engine"] != "ffmpeg" and _derive_job_status(job, counts) in ("queued", "running"):
+                    # So that a job nobody can take does not look like a slow one.
+                    found = matching.online(cur, job["blender_version"], now)
+                    machines = sum(vram >= job["min_vram_mb"] for vram in found)
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
         raise _unavailable(exc) from exc
 
@@ -2812,7 +2929,9 @@ def get_render_job(job_id: str, authorization: str | None = Header(default=None)
         )
         for row in frame_rows
     ]
-    return _render_job_view(job, counts, frames=frames)
+    view = _render_job_view(job, counts, frames=frames)
+    view.machines_online = machines
+    return view
 
 
 @app.get("/v1/render/jobs/{job_id}/artifacts", response_model=RenderArtifactList)
@@ -2918,6 +3037,9 @@ def cancel_render_job(job_id: str, authorization: str | None = Header(default=No
 @app.post("/providers/render/claim", response_model=RenderClaimResponse)
 def claim_render_frame(
     node_id: str,
+    renews: bool = False,
+    media: bool = False,
+    upscale: bool = False,
     authorization: str | None = Header(default=None),
 ):
     """Hand this node at most one frame, or nothing.
@@ -2953,12 +3075,15 @@ def claim_render_frame(
                 now = _now()
                 node_blender = node["blender_version"]
                 if not (
-                    node["accepts_work"] and node["render_eligible"] and node_blender
+                    node["accepts_work"] and node["render_eligible"] and (node_blender or media)
                     and liveness(node["last_heartbeat_at"], now, ttl()) == "online"
+                    and not occupancy.session_open(cur, node_id)
+                    and not occupancy.deployment_open(cur, node_id, now)
+                    and not reliability.resting_until(cur, node_id, now)
                 ):
                     return RenderClaimResponse(frame=None, poll_interval_s=interval)
                 bucket = _render_storage()
-                lease_until = now + timedelta(seconds=render_lease_s())
+                lease_until = now + (leases.RENEWABLE if renews else timedelta(seconds=render_lease_s()))
                 cur.execute(
                     """
                     UPDATE render_frames SET
@@ -2975,9 +3100,12 @@ def claim_render_frame(
                         JOIN users u ON u.user_id = j.user_id
                         WHERE j.status = 'queued'
                           AND u.render_enabled
-                          AND split_part(j.blender_version, '.', 1)
+                          AND CASE WHEN j.engine = 'ffmpeg'
+                              THEN %(media)s AND (%(upscale)s OR j.preset IS DISTINCT FROM 'upscale-2x')
+                              ELSE split_part(j.blender_version, '.', 1)
                               || '.' || split_part(j.blender_version, '.', 2)
-                              = %(blender_series)s
+                              = %(blender_series)s::text END
+                          AND j.min_vram_mb <= %(vram)s
                           AND f.attempts < %(max_attempts)s
                           AND (
                                 f.status = 'queued'
@@ -2994,7 +3122,10 @@ def claim_render_frame(
                         "account": node["provider_account_id"],
                         "now": now,
                         "lease_until": lease_until,
-                        "blender_series": _version_series(node_blender),
+                        "blender_series": _version_series(node_blender) if node_blender else None,
+                        "media": media,
+                        "upscale": upscale,
+                        "vram": matching.usable_vram_mb(node),
                         "max_attempts": max_frame_attempts(),
                     },
                 )
@@ -3006,12 +3137,22 @@ def claim_render_frame(
 
                 cur.execute(
                     """
-                    SELECT blender_version, engine, output_format, source_object_key
+                    SELECT blender_version, engine, output_format, source_object_key, preset, frames_job_id
                     FROM render_jobs WHERE job_id = %s
                     """,
                     (row["job_id"],),
                 )
                 job = cur.fetchone()
+                frame_keys = None
+                if job["frames_job_id"]:
+                    cur.execute(
+                        """
+                        SELECT output_object_key FROM render_frames
+                        WHERE job_id = %s AND status = 'completed' ORDER BY frame_number
+                        """,
+                        (job["frames_job_id"],),
+                    )
+                    frame_keys = [frame["output_object_key"] for frame in cur.fetchall()]
             conn.commit()
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
         raise _unavailable(exc) from exc
@@ -3024,6 +3165,11 @@ def claim_render_frame(
     # a late PUT would overwrite a good result with a stale one.
     url_ttl = max(60, int((row["lease_expires_at"] - now).total_seconds()))
 
+    # Reading is different. A long render has thousands of frames to fetch, and
+    # a link that died halfway would fail a healthy machine. These can only
+    # read pictures this machine was already given.
+    frame_urls = frame_keys and [bucket.presign_get(key, FRAME_LINK_TTL_S, now=now) for key in frame_keys]
+
     return RenderClaimResponse(
         frame=RenderFrameOffer(
             frame_id=row["frame_id"],
@@ -3032,9 +3178,12 @@ def claim_render_frame(
             blender_version=job["blender_version"],
             engine=job["engine"],
             output_format=job["output_format"],
-            source_url=bucket.presign_get(job["source_object_key"], url_ttl, now=now),
+            preset=job["preset"],
+            source_url=frame_urls[0] if frame_urls else bucket.presign_get(job["source_object_key"], url_ttl, now=now),
+            frame_urls=frame_urls,
             output_url=bucket.presign_put(output_key, url_ttl, now=now),
             lease_expires_at=row["lease_expires_at"],
+            expires_in_s=(lease_until - now).total_seconds(),
         ),
         poll_interval_s=interval,
     )
@@ -3097,6 +3246,60 @@ def _reject_output(bucket, output_key: str, stored: int | None, output_format: s
     return None
 
 
+def _settle_frame(cur: psycopg.Cursor, frame: dict, reported_seconds: float, now: datetime) -> None:
+    """Charge for one finished frame, never past the customer's limit.
+
+    The provider reports its GPU time and is paid for it, so it is capped by how
+    long the orchestrator saw it hold the frame. The job row is locked so that
+    two frames finishing together cannot both spend the last of the limit.
+    """
+    cur.execute(
+        """
+        SELECT j.user_id, j.spending_limit_usd, q.price_micros, q.price_per_units
+        FROM render_jobs j LEFT JOIN render_quotes q ON q.quote_id = j.quote_id
+        WHERE j.job_id = %s FOR UPDATE OF j
+        """,
+        (frame["job_id"],),
+    )
+    job = cur.fetchone()
+    held_ms = max(0, int((now - frame["claimed_at"]).total_seconds() * 1000))
+    gpu_ms = min(int(reported_seconds * 1000), held_ms)
+    if job["price_per_units"]:
+        # What the customer was quoted, even if the price has changed since.
+        rate = {"amount_micros": job["price_micros"], "per_units": job["price_per_units"]}
+    else:
+        rate = ledger.price(cur, "render", "gpu_ms")
+    limit = job["spending_limit_usd"]
+    exhausted = False
+    if limit is not None:
+        cur.execute(
+            """
+            SELECT COALESCE(SUM(l.amount_micros), 0)::bigint AS micros FROM ledger_entries l
+            JOIN render_frames f ON f.frame_id = l.work_id
+            WHERE l.work_kind = 'render' AND l.entry_type = 'customer_charge' AND f.job_id = %s
+            """,
+            (frame["job_id"],),
+        )
+        left = max(0, int(limit * 1_000_000) - cur.fetchone()["micros"])
+        if ledger.amount(gpu_ms, rate["amount_micros"], rate["per_units"]) >= left:
+            exhausted = True
+            gpu_ms = min(gpu_ms, left * rate["per_units"] // max(1, rate["amount_micros"]))
+    ledger.settle(
+        cur, "render", frame["frame_id"], user_id=job["user_id"],
+        provider_account_id=frame["provider_account_id"], lines=[("gpu_ms", gpu_ms, rate)],
+    )
+    if exhausted:
+        # Said out loud. Leaving the rest queued would look like a slow fleet.
+        cur.execute(
+            """
+            UPDATE render_jobs SET status = 'cancelled', cancelled_at = %(now)s, error_code = 'spending_limit_reached'
+            WHERE job_id = %(job)s AND status = 'queued'
+              AND EXISTS (SELECT 1 FROM render_frames WHERE job_id = %(job)s AND status IN ('queued', 'claimed'))
+            """,
+            {"now": now, "job": frame["job_id"]},
+        )
+
+
 @app.post(
     "/providers/render/frames/{frame_id}/result",
     response_model=RenderResultAccepted,
@@ -3126,10 +3329,8 @@ def submit_render_result(
     object satisfied "something is there" and was delivered to the customer as
     their render. See _reject_output().
 
-    HAND-BUILT SEAM: render_seconds is stored as evidence of what the runtime
-    reported. It is not a bill. Turning it into an amount owed is metering,
-    hand-built under ADR 0002, and agent/core/meter.py still raises
-    NotImplementedError.
+    render_seconds is stored as reported. _settle_frame caps it by how long the
+    frame was held before charging for it.
     """
     digest = _bearer_digest(authorization)
     now = _now()
@@ -3204,7 +3405,7 @@ def submit_render_result(
                     WHERE frame_id = %s
                       AND node_id = %s
                       AND status = 'claimed' AND claimed_at >= %s
-                    RETURNING frame_id
+                    RETURNING frame_id, job_id, claimed_at, provider_account_id
                     """,
                     (
                         terminal,
@@ -3219,6 +3420,8 @@ def submit_render_result(
                     ),
                 )
                 row = cur.fetchone()
+                if row and terminal == "completed":
+                    _settle_frame(cur, row, req.render_seconds or 0, now)
             conn.commit()
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
         raise _unavailable(exc) from exc

@@ -33,20 +33,29 @@ const API_ORIGINS = [
     'http://127.0.0.1:8080',
 ];
 
-if (process.env.VITE_ORCHESTRATOR_URL) {
-    // A deployment pointed at its own backend has to be able to reach it. This
-    // is read at build time from the same variable services/api.js reads at
-    // run time, so the two cannot drift into a policy that blocks every request
-    // the app makes.
+// Both come from the build environment, and both have to be named exactly:
+//
+// VITE_ORCHESTRATOR_URL is read again at run time by services/api.js, so the
+// policy and the app cannot drift apart.
+//
+// VITE_RENDER_STORAGE_ORIGIN is where the browser PUTs project files, on a
+// signed link from the orchestrator. It is RENDER_STORAGE_ENDPOINT without a
+// path. Without it the browser blocks every upload before it leaves the page,
+// and the only trace is a line in the console.
+for (const name of ['VITE_ORCHESTRATOR_URL', 'VITE_RENDER_STORAGE_ORIGIN']) {
+    if (!process.env[name]) continue;
     try {
-        API_ORIGINS.push(new URL(process.env.VITE_ORCHESTRATOR_URL).origin);
+        API_ORIGINS.push(new URL(process.env[name]).origin);
     }
     catch {
         throw new Error(
-            `VITE_ORCHESTRATOR_URL is not a valid URL: ${process.env.VITE_ORCHESTRATOR_URL}. `
-            + 'Refusing to build a bundle whose content policy would block every API call.',
+            `${name} is not a valid URL: ${process.env[name]}. `
+            + 'Refusing to build a bundle whose content policy would block its requests.',
         );
     }
+}
+if (!process.env.VITE_RENDER_STORAGE_ORIGIN) {
+    console.warn('VITE_RENDER_STORAGE_ORIGIN is not set: this build cannot upload render projects or videos.');
 }
 
 const CSP = [

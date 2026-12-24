@@ -7,8 +7,12 @@ const WORKING = [
     ['API keys and usage', 'Create, revoke, and see token counts for each key.'],
     ['Provider accounts', 'Issue enrolment keys, see your machines, and revoke them.'],
     ['Blender frame rendering', 'Limited to accounts enabled for the pilot.'],
+    ['Video conversion and upscaling', 'Convert a video, or double its size with a small neural network.'],
+    ['Your own model on a rented machine', 'One reviewed model on one PC, for you alone. For pilot accounts.'],
+    ['Live streaming to the browser', 'Tested with our own test picture. No games are approved yet.'],
+    ['Usage records', 'Every charge is listed, in test credits.'],
 ];
-const NEXT = ['Public rentals', 'Payments and payouts', 'Sandboxing for untrusted work', 'Remote workstations', 'Cloud gaming'];
+const NEXT = ['Public rentals', 'Real payments and payouts', 'Sandboxing for untrusted work', 'Approved games and applications'];
 const Features = () => (<section id="features" className="scroll-mt-16 bg-white text-ink-900">
     <div className="shell grid gap-12 py-[clamp(3.5rem,7vw,6rem)] lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)] lg:gap-16">
       <div>

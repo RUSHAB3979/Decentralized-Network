@@ -4,6 +4,7 @@ import {
   Bell,
   BrainCircuit,
   Clapperboard,
+  FolderOpen,
   Gamepad2,
   LayoutDashboard,
   Menu,
@@ -17,6 +18,7 @@ import Logo from '../Logo';
 
 const NAV_ITEMS = [
   { label: 'Overview', route: '/app', icon: LayoutDashboard },
+  { label: 'Projects', route: '/app/projects', icon: FolderOpen },
   { label: 'Render & media', route: '/app/render', icon: Clapperboard },
   { label: 'Model APIs', route: '/app/models', icon: BrainCircuit },
   { label: 'Workstations', route: '/app/workstations', icon: MonitorUp },
@@ -140,9 +142,9 @@ const AppShell = ({ currentRoute, onNavigate, children, session }) => {
         <div className="rounded-2xl bg-ink-950/45 p-4">
           <div className="flex items-center gap-2 text-sm font-semibold">
             <Activity className="h-4 w-4 text-emerald-300" />
-            Partly live console
+            Pilot console
           </div>
-          <p className="mt-2 text-[13px] leading-5 text-white/85">Model APIs and Blender renders are connected. Billing, workstations, gaming and render prices are previews.</p>
+          <p className="mt-2 text-[13px] leading-5 text-white/85">Models, renders, sessions and billing are connected. Prices are test credits, and live sessions are for pilot accounts.</p>
         </div>
       </div>
     </div>

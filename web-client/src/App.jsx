@@ -10,12 +10,14 @@ import Footer from './components/Footer';
 import AuthPage from './components/AuthPage';
 import AppShell from './components/app/AppShell';
 import MarketplaceDashboard from './components/app/MarketplaceDashboard';
+import ProjectsPage from './components/app/ProjectsPage';
+import ProjectPage from './components/app/ProjectPage';
 import RenderJobPage from './components/app/RenderJobPage';
 import RenderJobsPage from './components/app/RenderJobsPage';
 import RenderJobDetailPage from './components/app/RenderJobDetailPage';
 import ModelApiPage from './components/app/ModelApiPage';
-import WorkstationPage from './components/app/WorkstationPage';
-import GamingPage from './components/app/GamingPage';
+import LiveSessionsPage from './components/app/LiveSessionsPage';
+import SessionStage from './components/app/SessionStage';
 import ProviderConsolePage from './components/app/ProviderConsolePage';
 import BillingPage from './components/app/BillingPage';
 import { useSession } from './hooks/useSession';
@@ -96,10 +98,17 @@ const App = () => {
             const jobId = route.slice('/app/render/jobs/'.length);
             page = <RenderJobDetailPage jobId={jobId} onNavigate={navigate}/>;
         }
+        const fileId = route.match(/^\/app\/render\/files\/(fil_[0-9a-f]{32})$/)?.[1];
+        if (fileId) page = <RenderJobPage key={fileId} fileId={fileId} onNavigate={navigate}/>;
+        if (route === '/app/projects') page = <ProjectsPage onNavigate={navigate}/>;
+        const projectId = route.match(/^\/app\/projects\/(prj_[0-9a-f]{32})$/)?.[1];
+        if (projectId) page = <ProjectPage key={projectId} projectId={projectId} onNavigate={navigate}/>;
         if (route === '/app/models') page = <ModelApiPage onNavigate={navigate}/>;
-        if (route === '/app/workstations') page = <WorkstationPage onNavigate={navigate}/>;
-        if (route === '/app/gaming') page = <GamingPage onNavigate={navigate}/>;
-        if (route === '/app/billing') page = <BillingPage onNavigate={navigate}/>;
+        if (route === '/app/workstations') page = <LiveSessionsPage key="workstation" kind="workstation" onNavigate={navigate}/>;
+        if (route === '/app/gaming') page = <LiveSessionsPage key="game" kind="game" onNavigate={navigate}/>;
+        const sessionId = route.match(/^\/app\/sessions\/(ses_[0-9a-f]{32})$/)?.[1];
+        if (sessionId) page = <SessionStage key={sessionId} sessionId={sessionId} onNavigate={navigate}/>;
+        if (route === '/app/billing') page = <BillingPage/>;
         return <AppShell currentRoute={route} onNavigate={navigate} session={session}>{page}</AppShell>;
     }
     return (<div className="relative min-h-screen bg-ink-950">

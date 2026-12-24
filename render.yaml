@@ -1,4 +1,4 @@
-# Render Blueprint — the orchestrator and its database.
+# Render Blueprint — the orchestrator. Its database is on Neon, see DATABASE_URL.
 #
 # WHY THE BACKEND IS HERE AND NOT ON VERCEL
 #
@@ -21,8 +21,7 @@
 # what this file describes.
 #
 # TO DEPLOY: Render dashboard -> New -> Blueprint -> pick this repository.
-# Render reads this file, creates both resources, and wires DATABASE_URL from
-# the database into the service automatically.
+# Render reads this file, creates the service, and asks for DATABASE_URL.
 #
 # The service name below must match the deployed service, because the name is
 # what determines the public hostname (<name>.onrender.com) that the frontend
@@ -30,16 +29,6 @@
 # the first deployment was actually created as; renaming it here would point the
 # blueprint at a service that does not exist and create a second one next to the
 # working one.
-
-databases:
-  - name: nodeforge-db
-    databaseName: marketplace
-    user: marketplace
-    plan: free
-    # Free Postgres on Render is time-limited and is deleted when it expires.
-    # Fine for a demo; move to a paid tier before anyone's provider history
-    # matters, because `registered_at` is the only tenure signal the system has
-    # and it does not survive a dropped database.
 
 services:
   - type: web
@@ -65,11 +54,20 @@ services:
     healthCheckPath: /health
 
     envVars:
-      # Wired by Render from the database above. Never written down anywhere.
+      # Set by hand in the dashboard, and never written down here: it holds the
+      # password. `sync: false` makes Render leave that value alone when this
+      # file changes. Do not go back to `fromDatabase`: that would point the
+      # service at Render's own Postgres again on the next merge.
+      #
+      # The database is a PostgreSQL project on Neon, in the region next to this
+      # service. Render's free Postgres is deleted some weeks after it is made.
+      # Use Neon's direct address, not the one with `-pooler` in it.
+      #
+      # Neon's free plan is awake for about 400 hours a month. A provider that
+      # polls for work keeps it awake, so one machine left on all month uses
+      # that up. The database is then off until the next month.
       - key: DATABASE_URL
-        fromDatabase:
-          name: nodeforge-db
-          property: connectionString
+        sync: false
 
       # gpuorbit.dev is the primary browser origin. Keep the Vercel and
       # GitHub Pages origins while those deployments are still supported.
@@ -115,7 +113,20 @@ services:
         value: "3"
 
       # Kept under Render's free-tier request ceiling. The customer gets a 504
-      # after this and the job stays queued, so a slow provider costs a retry
-      # rather than a lost request.
+      # after this, and the request is cancelled and not charged.
       - key: DISPATCH_WAIT_SEC
         value: "100"
+
+      # Live sessions. Refused until both TURN values are set in the dashboard.
+      # "relay" hides players and providers from each other.
+      - key: SESSION_ICE_POLICY
+        value: "relay"
+      - key: TURN_URLS
+        sync: false
+      - key: TURN_STATIC_SECRET
+        sync: false
+
+      # Test credits. Turn on only after giving pilot accounts credit: a
+      # customer without any is refused with HTTP 402.
+      - key: BILLING_ENFORCED
+        value: "false"

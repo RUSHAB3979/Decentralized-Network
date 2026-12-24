@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
-import pytest
+import os
+from uuid import uuid4
 
-from orchestrator import limits
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+
+from orchestrator import limits, main
 
 
 @pytest.fixture(autouse=True)
@@ -27,3 +34,24 @@ def _fresh_admission_control():
     yield
     limits.auth_by_address.reset()
     limits.auth_by_account.reset()
+
+
+@pytest.fixture
+def client(monkeypatch):
+    """The real app on its own schema in a disposable Postgres."""
+    dsn = os.environ.get("TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("set TEST_POSTGRES_DSN to run against a disposable Postgres instance")
+    name = f"provider_test_{uuid4().hex}"
+    identifier = sql.Identifier(name)
+    with psycopg.connect(dsn, autocommit=True, connect_timeout=5) as admin:
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(identifier))
+        try:
+            monkeypatch.setenv("DATABASE_URL", make_conninfo(dsn, options=f"-csearch_path={name}"))
+            monkeypatch.setenv("SIGNUPS_OPEN", "true")
+            monkeypatch.setattr(main, "_schema_error", None)
+            with TestClient(main.app) as session:
+                assert session.get("/health").status_code == 200
+                yield session
+        finally:
+            admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(identifier))

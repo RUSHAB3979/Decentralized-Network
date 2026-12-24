@@ -22,12 +22,17 @@ from dotenv import load_dotenv
 
 from agent import reporter, worker
 from agent.runtime.ollama import OllamaError, OllamaSupervisor
+from agent.sessions import host as session_host
 from agent.state import ProviderState, Status
 from agent.ui import tray, window
 
 # Slow enough to be free, fast enough that a provider who kills Ollama sees the
 # tray go red before they wonder whether the app noticed.
 HEALTH_POLL_S = 15.0
+# Ending a session means letting go of keys, closing the stream and proving the
+# application is gone. Anything still running after this is ended by Windows
+# when the process exits, and confirmed on the next start.
+SESSION_QUIT_S = 25.0
 
 
 def _supervise(
@@ -43,22 +48,27 @@ def _supervise(
     except OllamaError as exc:
         # A provider without Ollama is the single most likely first-run
         # outcome, so it gets the tray tooltip rather than a log line.
-        state.set(Status.ERROR, str(exc))
-        return
-
-    source = "attached to running Ollama" if supervisor.adopted else "Ollama started"
-    print(f"[app] {source} at {supervisor.host}")
+        problem = str(exc)
+        state.set(Status.ERROR, problem)
+    else:
+        problem = "Ollama stopped responding"
+        source = "attached to running Ollama" if supervisor.adopted else "Ollama started"
+        print(f"[app] {source} at {supervisor.host}")
 
     while True:
-        if supervisor.is_up():
-            if accepting.is_set():
-                state.set(Status.IDLE, "ready for work")
-            else:
-                # Once leases exist this waits for them to finish. Today there
-                # is nothing in flight, so draining completes immediately.
-                state.set(Status.DRAINING, "not accepting new work")
+        if not accepting.is_set():
+            state.set(Status.DRAINING, "not accepting new work")
+        elif state.status is Status.BUSY:
+            # The worker owns the status while something is running, and puts
+            # back what it found when it finishes.
+            pass
+        elif supervisor.is_up():
+            state.set(Status.IDLE, "ready for work")
+        elif session_host.capability().titles:
+            # No text models on this machine, but it can still stream.
+            state.set(Status.IDLE, "ready for live sessions; Ollama is not running")
         else:
-            state.set(Status.ERROR, "Ollama stopped responding")
+            state.set(Status.ERROR, problem)
 
         if stop.wait(HEALTH_POLL_S):
             return
@@ -76,6 +86,11 @@ def main() -> int:
     accepting.set()
     stop = threading.Event()
     node_reporter = reporter.Reporter(state)
+    node_worker = worker.Worker(state, supervisor, node_reporter.base_url, node_reporter.enrolment)
+
+    # On its own thread: trying a video encoder can take several seconds, and
+    # nothing else needs to wait for the answer.
+    threading.Thread(target=session_host.probe, name="encoder-check", daemon=True).start()
 
     # Named for what it does, not for what it is. The bare name `worker` used
     # to live here and now belongs to the agent.worker module imported above --
@@ -110,7 +125,7 @@ def main() -> int:
     job_worker = threading.Thread(
         target=worker.run,
         args=(state, supervisor, accepting, stop),
-        kwargs={"base_url": node_reporter.base_url, "enrolment": node_reporter.enrolment},
+        kwargs={"worker": node_worker},
         name="worker",
         daemon=True,
     )
@@ -137,11 +152,11 @@ def main() -> int:
         # A clean deregister is a later milestone - it needs a credential,
         # or anyone could deregister anyone.
         telemetry_reporter.join(timeout=5)
-        # Bounded like the others. A job still running at this point is
-        # abandoned: its lease lapses server-side and another provider picks it
-        # up. Waiting for it would mean a provider who clicked Quit watches a
-        # spinner for the length of someone else's inference request.
-        job_worker.join(timeout=5)
+        # A live session gets time to close properly. Other work does not: a
+        # provider who clicked Quit should not wait out someone else's request,
+        # so it is handed back and another machine starts it straight away.
+        job_worker.join(timeout=SESSION_QUIT_S if node_worker.sessions.active else 5)
+        node_worker.hand_back()
         # Only stops a server this process started; an Ollama the provider was
         # already running is left alone. See runtime/ollama.py.
         supervisor.stop()

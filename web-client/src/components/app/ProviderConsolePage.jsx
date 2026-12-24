@@ -2,7 +2,9 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeft, ClipboardList, KeyRound, LogOut, Server, WalletCards } from 'lucide-react';
 import Logo from '../Logo';
 import { useProviderSession } from '../../hooks/useProviderSession';
+import StatementView from './StatementView';
 import {
+  fetchEarnings,
   fetchEnrolmentKeys,
   fetchOwnedNodes,
   fetchProviderJobs,
@@ -21,6 +23,11 @@ const TABS = [
   { label: 'Jobs', icon: ClipboardList },
   { label: 'Earnings', icon: WalletCards },
 ];
+
+// What an operator has allowed this machine to do, in words.
+const approvals = (node) => [
+  node.inference_eligible && 'inference', node.render_eligible && 'rendering', node.session_eligible && 'live sessions',
+].filter(Boolean);
 
 function formatTime(value) {
   return new Date(value).toLocaleString();
@@ -204,7 +211,8 @@ function MachinesPanel({ token, invalidate, onEnrol }) {
         <ul className="mt-5 grid gap-3">
           {nodes.items.map((node) => {
             const name = node.hostname || node.node_id;
-            const state = node.revoked_at ? 'Revoked' : node.inference_eligible || node.render_eligible ? 'Approved' : 'Awaiting approval';
+            const approved = approvals(node);
+            const state = node.revoked_at ? 'Revoked' : approved.length ? 'Approved' : 'Awaiting approval';
             const heartbeat = node.liveness === 'online' ? 'Online' : node.liveness === 'offline' ? 'Offline' : 'No heartbeat yet';
             return (
               <li key={node.node_id} className="rounded-2xl bg-ink-850 p-5 sm:p-6">
@@ -215,7 +223,7 @@ function MachinesPanel({ token, invalidate, onEnrol }) {
                   <p className="mt-3 flex flex-wrap gap-2">
                     <span className={`${BADGE} ${TONE[state]}`}>{state}</span>
                     {!node.revoked_at && <span className={`${BADGE} bg-ink-950 text-slate-200`}><span className={`h-2 w-2 rounded-full ${node.liveness === 'online' ? 'bg-emerald-400' : 'bg-slate-500'}`} />{heartbeat}</span>}
-                    {!node.revoked_at && (node.inference_eligible || node.render_eligible) && node.liveness === 'online' && (
+                    {!node.revoked_at && approved.length > 0 && node.liveness === 'online' && (
                       <span className={`${BADGE} bg-ink-950 text-slate-200`}>{node.accepts_work ? 'Accepting work' : 'Work paused'}</span>
                     )}
                   </p>
@@ -224,6 +232,9 @@ function MachinesPanel({ token, invalidate, onEnrol }) {
                   <RevokeControl label={`Revoke machine ${name}`} disabled={busy} onConfirm={() => revoke(node.node_id)} />
                 )}
                 </div>
+                {node.resting_until && !node.revoked_at && (
+                  <p className="mt-4 rounded-2xl bg-ink-950 p-4 text-sm leading-6 text-amber-200">Its last three jobs failed, so it gets no work until {new Date(node.resting_until).toLocaleTimeString([], { timeStyle: 'short' })}. Check the app on that computer.</p>
+                )}
                 {node.liveness === 'online' && !node.revoked_at && (
                   <>
                     <dl className="mt-5 grid grid-cols-2 gap-5 sm:grid-cols-3">
@@ -232,14 +243,17 @@ function MachinesPanel({ token, invalidate, onEnrol }) {
                       <Reading label="Video memory" value={node.vram_total_mb != null ? (node.vram_total_mb / 1024).toFixed(0) : null} unit="GB" />
                     </dl>
                     <p className="mt-4 wrap-anywhere text-sm text-slate-300">
-                      {[node.gpu_name, node.ollama_reachable ? 'Ollama reachable' : 'Ollama unavailable'].filter(Boolean).join(', ')}
+                      {[
+                        node.gpu_name, node.ollama_reachable ? 'Ollama reachable' : 'Ollama unavailable',
+                        node.session_encoder ? `Can stream ${node.session_profiles.length} ${node.session_profiles.length === 1 ? 'title' : 'titles'}` : 'Streaming not set up',
+                      ].filter(Boolean).join(', ')}
                     </p>
                   </>
                 )}
-                {(node.last_heartbeat_at || (!node.revoked_at && (node.inference_eligible || node.render_eligible))) && (
+                {(node.last_heartbeat_at || (!node.revoked_at && approved.length > 0)) && (
                   <p className="mt-3 text-[13px] text-slate-400">
                     {[
-                      !node.revoked_at && (node.inference_eligible || node.render_eligible) && `Approved for ${[node.inference_eligible && 'inference', node.render_eligible && 'rendering'].filter(Boolean).join(' and ')}`,
+                      !node.revoked_at && approved.length > 0 && `Approved for ${approved.join(', ')}`,
                       node.last_heartbeat_at && `Last heartbeat ${formatTime(node.last_heartbeat_at)}`,
                     ].filter(Boolean).join('. ')}
                   </p>
@@ -382,7 +396,7 @@ function JobsPanel({ token, invalidate }) {
             return (
               <li key={`${job.workload}:${job.work_id}`} className="grid gap-3 p-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
                 <div className="min-w-0">
-                  <h3 className="text-base font-semibold">{job.workload === 'inference' ? 'Model inference' : 'Blender frame'}</h3>
+                  <h3 className="text-base font-semibold">{{ inference: 'Model inference', render_frame: 'Blender frame', session: 'Live session' }[job.workload]}</h3>
                   <p className="mt-1 wrap-anywhere font-mono text-[13px] text-slate-400">{job.work_id}</p>
                   <p className="mt-1 wrap-anywhere text-[13px] text-slate-400">Machine {job.node_id}</p>
                 </div>
@@ -396,6 +410,18 @@ function JobsPanel({ token, invalidate }) {
           })}
         </ul>
       )}
+    </section>
+  );
+}
+
+function EarningsPanel({ token, invalidate }) {
+  const earnings = useProviderCollection(fetchEarnings, token, invalidate);
+  return (
+    <section>
+      {earnings.error && <p className="mb-4 text-sm text-red-300" role="alert">{earnings.error}</p>}
+      {!earnings.items && !earnings.error && <p className="text-sm text-slate-400" role="status">Loading earnings…</p>}
+      {earnings.items && <StatementView statement={earnings.items} balanceLabel="Earned so far" empty="Nothing yet. Earnings appear when a job or session finishes." />}
+      <p className="mt-4 text-sm text-slate-400">There are no payouts yet, so nothing here can be withdrawn.</p>
     </section>
   );
 }
@@ -427,12 +453,7 @@ function ProviderWorkspace({ session }) {
       {tab === 'Machines' && <MachinesPanel token={token} invalidate={invalidate} onEnrol={() => setTab('Enrolment keys')} />}
       {tab === 'Enrolment keys' && <EnrolmentPanel token={token} invalidate={invalidate} />}
       {tab === 'Jobs' && <JobsPanel token={token} invalidate={invalidate} />}
-      {tab === 'Earnings' && (
-        <section className={PANEL}>
-          <h2 className="text-2xl font-bold tracking-tight">Earnings preview</h2>
-          <p className="mt-2 text-sm text-slate-400">Earnings and payouts will become available after usage metering is enabled.</p>
-        </section>
-      )}
+      {tab === 'Earnings' && <EarningsPanel token={token} invalidate={invalidate} />}
     </>
   );
 }

@@ -1,143 +1,174 @@
-"""Machine identity and the orchestrator credential. HAND-BUILT - see README.md.
+"""Machine identity and the orchestrator credential, held by Windows DPAPI.
 
-Failure mode: a credential stored badly works exactly as well as one stored
-well. There is no test that goes red, no traceback, and no moment where the
-provider finds out. That is why this is not generated.
+identity.py says WHO this machine claims to be; that id is public. This module
+holds the PROOF. Anyone who can read the proof can act as this node, and a
+credential stored badly works exactly as well as one stored properly, so nothing
+goes red when it is wrong. The rules below are therefore invariants with tests.
 
-This file is a specification, not an implementation. Everything below is the
-result of building M1 around the hole this module leaves; it is written down so
-that whoever fills the hole is not rediscovering it.
-
---------------------------------------------------------------------------
-WHAT M1 SETTLED, AND WHAT IT LEFT TO THIS MODULE
---------------------------------------------------------------------------
-
-M1 shipped `agent/identity.py`, which produces a stable `node_id`. That is a
-*public identifier*, not a credential: it is derived from the Windows MachineGuid
-and is expected to appear in logs, URLs, support tickets, and the marketplace UI.
-Anyone who learns it can already impersonate the node today, because
-`POST /providers/heartbeat` is unauthenticated (see
-`docs/adr/0004-m1-unauthenticated-heartbeat.md`).
-
-So the split is:
-
-    identity.py  ->  WHO this machine claims to be   (public, derivable)
-    creds.py     ->  PROOF that the claim is true    (secret, unforgeable)
-
-Do not let the existence of `identity.py` make this module look optional. ADR
-0004 is explicitly a temporary position, and **this module is what retires it.**
-The ADR lists the conditions that end it; the earliest of them is a lease
-becoming claimable by node id.
-
---------------------------------------------------------------------------
-DESIGN NOTES THAT ARE ALREADY DECIDED
---------------------------------------------------------------------------
-
-- The credential belongs to the *machine*, not the person. A provider with two
-  PCs has two of these, and revoking one must not log out the other.
-- On Windows the storage answer is almost certainly DPAPI
-  (`CryptProtectData`, user scope), not a file in %APPDATA% and not the
-  registry. DPAPI ties the ciphertext to the Windows account, so copying the
-  file to another machine yields nothing.
-- Rotation has to work while the node is running, because the alternative is
-  telling providers to reinstall.
-- A customer's token must never appear here or anywhere else on this machine.
-  It terminates at the gateway. This module handles the provider's own
-  credential only.
-
---------------------------------------------------------------------------
-DESIGN QUESTIONS M1 RAISED AND DID NOT ANSWER
---------------------------------------------------------------------------
-
-1. **How does an unenrolled machine get its first credential?**
-   Two shapes, both defensible, with different failure modes:
-
-   (a) *Enrolment code.* The provider copies a short-lived code out of the web
-       console and pastes it into the desktop app; the agent trades it for a
-       long-lived credential. Binds the node to a human account, which is what
-       payouts will eventually require. Costs a UI flow the app does not have.
-
-   (b) *Trust on first registration.* The first `POST /providers/register` for
-       an unseen node_id returns a secret. Zero friction, and wrong: a node_id
-       is derivable from a machine the attacker does not have to own, and the
-       first caller wins. Only acceptable if registration is itself gated.
-
-   Whichever is chosen, write down what happens when the same machine enrols
-   twice, because reinstalling Windows regenerates the MachineGuid and
-   therefore the node_id, while restoring an image does not.
-
-2. **What does the credential prove, and to which request?**
-   The reporter sends `node_id` in the request *body*. If the credential is
-   checked but not bound to that body field, any enrolled node can heartbeat as
-   any other node, and the check buys nothing. The server must reject a request
-   whose credential does not match the claimed node_id. State that as an
-   invariant before writing the client half.
-
-3. **How does a node recover when the registry has lost it?**
-   Today `POST /providers/heartbeat` returns 404 for an unknown node and the
-   agent silently re-registers (`agent/reporter.py`), so a wiped database
-   self-heals. Once registration needs a credential, that path must still work
-   for a machine that holds a valid credential but has no row - otherwise a
-   restore-from-backup bricks every provider at once, quietly, and they will
-   not all reinstall.
-
-4. **What happens when `load()` returns None mid-run?**
-   The reporter must not degrade to unauthenticated requests when the
-   credential cannot be read: that is a downgrade attack in the shape of a
-   convenience. It should move the node to ERROR and say so in the UI. This is
-   the single most likely way for this module to fail *silently* in service,
-   as opposed to at enrolment.
-
-5. **Cost per call.** `Reporter.heartbeat()` runs every ~15s for the life of the
-   process. If `load()` reaches DPAPI on every call, that is a syscall per
-   heartbeat forever. Cache in memory, and make `clear()` and rotation
-   invalidate the cache - a stale cached credential survives a revocation,
-   which is precisely the failure this module exists to prevent.
-
-6. **Clean deregistration on quit.** `agent/app.py::on_quit` currently cannot
-   tell the orchestrator it is going away, because an unauthenticated shutdown
-   endpoint would let anyone take any node offline. With a credential it
-   becomes possible, and liveness stops depending on a 120s TTL for the common
-   case of a provider quitting deliberately.
-
---------------------------------------------------------------------------
-ACCEPTANCE, WHEN THIS IS EVENTUALLY WRITTEN
---------------------------------------------------------------------------
-
-The tests that matter are the ones that fail loudly for a defect that would
-otherwise be invisible:
-
-- A credential written by one Windows account is unreadable by another on the
-  same machine. (If this passes trivially, DPAPI is not actually being used.)
-- `clear()` leaves nothing recoverable, and a subsequent `load()` returns None
-  rather than a stale cached value.
-- Rotation mid-run: the next request after `store()` uses the new credential,
-  with no restart.
-- A heartbeat signed for node A is rejected when it claims node B.
-- The credential never appears in a log line, a traceback, or the dashboard.
+1. The secret touches the disk only as DPAPI ciphertext, scoped to the current
+   Windows account. Copying the file to another machine or account yields
+   nothing. There is NO plaintext fallback, including off Windows: a silent
+   fallback is the one bug here nobody would ever notice.
+2. "Not enrolled" and "cannot read the credential" are different answers. load()
+   returns None only when there is no credential. A file that exists and cannot
+   be decrypted raises, so the caller shows an error instead of quietly asking a
+   provider to enrol again or, worse, sending an unauthenticated request.
+3. store() replaces the file atomically. A crash mid-rotation leaves the old
+   credential or the new one, never half of one.
+4. The in-memory copy is replaced or dropped before store() or clear() returns,
+   so a rotated or revoked credential cannot outlive the call that retired it.
+5. The secret never appears in an exception. Errors carry an error code only.
 """
 
 from __future__ import annotations
 
+import os
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+from agent import identity
+
+_FILENAME = "node_credential.bin"
+
+# Written by builds that predate this module. It is the same secret in plain
+# text, so leaving one behind would undo everything above.
+_LEGACY_PLAINTEXT = "node_token"
+
+# Identifies the format, so a later change is recognised rather than decrypted
+# as garbage. Also mixed into DPAPI as entropy: another program running as the
+# same user cannot unwrap this blob by accident. It is not a secret, and it does
+# not defend against malware running as the provider.
+_MAGIC = b"GPUORBIT-CRED-1\n"
+
+_lock = threading.RLock()
+_cached: str | None = None
+
+
+def _path() -> Path:
+    return identity.state_dir() / _FILENAME
+
 
 def load() -> str | None:
-    """Return this machine's orchestrator credential, or None if unenrolled.
+    """This machine's credential, or None if it is not enrolled.
 
-    Callers must treat None as "stop and report ERROR", never as "send the
-    request without one". See design question 4.
+    Raises OSError or RuntimeError when a credential exists and cannot be read.
+    Callers must stop and report that. They must never send a request without it.
     """
-    raise NotImplementedError
+    global _cached
+    with _lock:
+        if _cached is not None:
+            return _cached
+        try:
+            blob = _path().read_bytes()
+        except FileNotFoundError:
+            return None
+        if not blob.startswith(_MAGIC):
+            raise OSError("the stored node credential is damaged")
+        secret = _unprotect(blob[len(_MAGIC) :])
+        try:
+            _cached = secret.decode("ascii")
+        except UnicodeDecodeError:
+            # `from None`: the original exception carries the bytes.
+            raise OSError("the stored node credential is damaged") from None
+        return _cached
 
 
 def store(credential: str) -> None:
-    """Persist the credential so it survives reboot but not exfiltration.
-
-    Must be safe to call while the node is running: this is also the rotation
-    path, and any in-memory cache has to be invalidated here.
-    """
-    raise NotImplementedError
+    """Encrypt and save the credential. Also the rotation path."""
+    global _cached
+    if not credential or not credential.isascii():
+        raise ValueError("refusing to store an empty or malformed credential")
+    with _lock:
+        blob = _MAGIC + _protect(credential.encode("ascii"))
+        path = _path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Same directory, so os.replace is a rename and not a copy.
+        handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=".cred-")
+        try:
+            with os.fdopen(handle, "wb") as out:
+                out.write(blob)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temporary, path)
+        except BaseException:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+        _cached = credential
+        _remove_legacy_plaintext()
 
 
 def clear() -> None:
-    """Remove the credential. Must leave the machine safely unenrolled."""
-    raise NotImplementedError
+    """Forget the credential. Safe to call when there is none."""
+    global _cached
+    with _lock:
+        # Memory first. If the delete then fails, this process has still stopped
+        # using a credential the server rejected, and the error is reported.
+        _cached = None
+        _path().unlink(missing_ok=True)
+        _remove_legacy_plaintext()
+
+
+def _remove_legacy_plaintext() -> None:
+    (identity.state_dir() / _LEGACY_PLAINTEXT).unlink(missing_ok=True)
+
+
+if sys.platform == "win32":
+    import ctypes
+    from ctypes import wintypes
+
+    class _Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_ubyte))]
+
+    # Never show a prompt: this runs on a background thread with nobody watching.
+    _UI_FORBIDDEN = 0x1
+
+    _crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # Declared in full. ctypes otherwise assumes 32-bit ints and truncates
+    # pointers on 64-bit Windows, which works until the address is high enough.
+    for _name in ("CryptProtectData", "CryptUnprotectData"):
+        _function = getattr(_crypt32, _name)
+        _function.restype = wintypes.BOOL
+        _function.argtypes = [
+            ctypes.POINTER(_Blob), ctypes.c_void_p, ctypes.POINTER(_Blob),
+            ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_Blob),
+        ]
+    _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    _kernel32.LocalFree.restype = ctypes.c_void_p
+
+    def _dpapi(name: str, data: bytes) -> bytes:
+        def blob(raw: bytes) -> _Blob:
+            buffer = (ctypes.c_ubyte * len(raw)).from_buffer_copy(raw)
+            return _Blob(len(raw), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte)))
+
+        source, entropy, result = blob(data), blob(_MAGIC), _Blob()
+        ok = getattr(_crypt32, name)(
+            ctypes.byref(source), None, ctypes.byref(entropy), None, None,
+            _UI_FORBIDDEN, ctypes.byref(result),
+        )
+        error = ctypes.get_last_error()
+        try:
+            ctypes.memset(source.data, 0, source.size)
+            if not ok:
+                raise OSError(error, f"{name} failed with Windows error {error}")
+            return ctypes.string_at(result.data, result.size)
+        finally:
+            if result.data:
+                ctypes.memset(result.data, 0, result.size)
+                _kernel32.LocalFree(result.data)
+
+    def _protect(secret: bytes) -> bytes:
+        return _dpapi("CryptProtectData", secret)
+
+    def _unprotect(ciphertext: bytes) -> bytes:
+        return _dpapi("CryptUnprotectData", ciphertext)
+
+else:
+
+    def _protect(secret: bytes) -> bytes:
+        raise RuntimeError("storing a node credential needs Windows DPAPI")
+
+    def _unprotect(ciphertext: bytes) -> bytes:
+        raise RuntimeError("reading a node credential needs Windows DPAPI")

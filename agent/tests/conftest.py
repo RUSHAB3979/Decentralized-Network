@@ -9,6 +9,12 @@ from agent.runtime import blender
 
 
 @pytest.fixture(autouse=True)
+def _own_state_dir(monkeypatch, tmp_path):
+    """Keep every test out of the real app's files on the machine running it."""
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+
+
+@pytest.fixture(autouse=True)
 def _forget_blender_probe():
     """Stop one test's idea of this machine from becoming every test's.
 
@@ -45,3 +51,9 @@ def _stored_node_token(monkeypatch):
     """Stub the Windows credential interface in the platform-neutral suite."""
     monkeypatch.setattr(creds, "load", lambda: "test-node-token")
     monkeypatch.setattr(creds, "clear", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_ffmpeg(monkeypatch):
+    """A worker under test must not start offering this machine's FFmpeg."""
+    monkeypatch.setenv("FFMPEG_PATH", "/nonexistent/ffmpeg")

@@ -25,7 +25,38 @@ export const RenderStatusBadge = ({ status }) => (
   </span>
 );
 
+export const VIDEO_PRESETS = {
+  'mp4-1080p': 'MP4, up to 1080p',
+  'mp4-720p': 'MP4, up to 720p, smaller file',
+  'hevc-1080p': 'HEVC, up to 1080p, smallest file',
+  'upscale-2x': 'AI upscale to double size, up to 4K',
+};
+
+export const gpuText = (minVramMb) => (minVramMb ? `${Math.round(minVramMb / 1000)} GB or more` : 'Any machine');
+
+const FRAME_ERRORS = {
+  AlreadyLarge: 'This video is already larger than 1080p, so it cannot be doubled.',
+  OutOfGpuMemory: 'Not enough graphics memory. Submit the job again with a larger GPU size.',
+};
+export const frameErrorText = (code) => FRAME_ERRORS[code] ?? code;
+
+export const isVideo = (job) => job?.engine === 'ffmpeg';
+
+export function workloadText(job) {
+  if (job.frames_job_id) return `Frames to video, ${job.preset.replace('join-', '')} fps`;
+  return isVideo(job) ? `Video: ${VIDEO_PRESETS[job.preset] ?? job.preset}` : `Blender ${job.blender_version} · ${job.engine}`;
+}
+
+export function outputText(job) {
+  return isVideo(job) ? 'One MP4 file' : `${job.output_format?.toUpperCase()} · frames ${job.frame_start}–${job.frame_end}`;
+}
+
 export function frameProgressText(job) {
+  if (isVideo(job)) {
+    if (job.frames_completed) return job.frames_job_id ? 'Joined' : 'Converted';
+    if (job.frames_failed) return isTerminalRenderStatus(job.status) ? 'Failed' : 'Failed, trying again';
+    return job.frames_running ? (job.frames_job_id ? 'Joining now' : 'Converting now') : 'Waiting';
+  }
   const completed = job?.frames_completed ?? 0;
   const total = job?.frame_count ?? 0;
   const failed = job?.frames_failed ?? 0;
@@ -41,12 +72,21 @@ export function frameProgressText(job) {
 
 export function renderStatusMessage(job) {
   if (job?.status === 'awaiting_upload') return 'Waiting for the project file to finish uploading.';
-  if (job?.status === 'queued') return 'Waiting for an available renderer.';
+  if (job?.status === 'queued' && job.machines_online === 0) {
+    return `No machine online can take this job (Blender ${job.blender_version}, ${job.min_vram_mb ? gpuText(job.min_vram_mb) : 'any GPU size'}). It starts when one comes online. You can also cancel it and choose a smaller size.`;
+  }
+  if (job?.status === 'queued') return 'Waiting for a free machine.';
   if (job?.status === 'running') return frameProgressText(job);
-  if (job?.status === 'completed') return 'Every frame reached a completed state.';
-  if (job?.status === 'failed') return job.error_code ? `Render failed: ${job.error_code}` : 'The render could not be completed.';
+  if (job?.status === 'completed') return isVideo(job) ? 'The video is ready to download.' : 'Every frame reached a completed state.';
+  if (job?.status === 'failed') return job.error_code ? `Failed: ${job.error_code}` : 'The job could not be completed.';
+  if (job?.status === 'cancelled' && job.error_code === 'spending_limit_reached') return 'Stopped because it reached your spending limit.';
   if (job?.status === 'cancelled') return 'This job was cancelled. Frames already rendering may still finish.';
   return 'Render status is not available.';
+}
+
+export function formatMicros(micros) {
+  const dollars = Number(micros) / 1_000_000;
+  return dollars > 0 && dollars < 0.01 ? 'under $0.01' : `$${dollars.toFixed(2)}`;
 }
 
 export function formatRenderDate(value) {

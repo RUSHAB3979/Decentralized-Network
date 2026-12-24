@@ -26,6 +26,7 @@ import httpx
 
 from agent import winproc
 from agent.runtime.ollama import DEFAULT_HOST, find_binary
+from agent.sessions import host as session_host
 from agent.state import ProviderState
 
 
@@ -91,18 +92,28 @@ class Orchestrator:
 
 
 @dataclass
+class LiveSessions:
+    """What this machine could stream: a working encoder and allowed titles."""
+
+    encoder: str | None = None
+    titles: list[str] = field(default_factory=list)
+
+
+@dataclass
 class Telemetry:
     host: Host
     gpu: Gpu | None
     ollama: Ollama
     node: Node
     orchestrator: Orchestrator
+    sessions: LiveSessions = field(default_factory=LiveSessions)
 
     @property
     def rentable(self) -> bool:
         """Whether this machine could actually serve paid work right now.
 
-        A GPU alone is not enough and a running Ollama alone is not enough.
+        A GPU alone is not enough: it also needs something to serve with it,
+        which is a running Ollama or a working video encoder for live sessions.
         The dashboard needs one honest answer to 'can I earn money on this
         box', and computing it here keeps every surface agreeing on it.
 
@@ -113,7 +124,7 @@ class Telemetry:
         `accepts_work` field is `node.accepts_work and rentable`. The link is
         reported separately and rendered separately.
         """
-        return self.gpu is not None and self.ollama.reachable
+        return self.gpu is not None and (self.ollama.reachable or bool(self.sessions.titles))
 
 
 def _ram_total_mb() -> int | None:
@@ -323,7 +334,13 @@ def snapshot(state: ProviderState, host: str = DEFAULT_HOST) -> Telemetry:
             detail=state.link_detail,
             url=state.link_url,
         ),
+        sessions=_sessions(),
     )
+
+
+def _sessions() -> LiveSessions:
+    found = session_host.capability()
+    return LiveSessions(found.encoder, list(found.titles))
 
 
 def to_dict(telemetry: Telemetry) -> dict:

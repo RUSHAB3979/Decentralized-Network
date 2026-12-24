@@ -15,7 +15,7 @@ export function isTerminalRenderStatus(status) {
   return TERMINAL_STATUSES.has(status);
 }
 
-async function renderRequest(path, { timeoutMs = RENDER_REQUEST_TIMEOUT_MS, ...options } = {}) {
+export async function renderRequest(path, { timeoutMs = RENDER_REQUEST_TIMEOUT_MS, ...options } = {}) {
   const token = storedToken();
   if (!token) throw new AuthError('You need to sign in first.', 401);
 
@@ -79,6 +79,33 @@ export function createRenderJob(payload) {
   });
 }
 
+// A converted video is a render job with engine "ffmpeg", so everything after
+// this call (upload, progress, download, cancel) is shared.
+export function createMediaJob(payload) {
+  return renderRequest('/media/jobs', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+// How many machines could take a render right now, by graphics memory.
+export function countRenderMachines(blenderVersion) {
+  return renderRequest(`/render/machines?blender_version=${encodeURIComponent(blenderVersion)}`);
+}
+
+// An estimate, a hard maximum and a locked price. Works for one job, for a day.
+export function createQuote(payload) {
+  return renderRequest('/quotes', { method: 'POST', body: JSON.stringify(payload) });
+}
+
+// Asking twice returns the same video, so a retry never pays twice.
+export function createVideoFromFrames(jobId, payload) {
+  return renderRequest(`/render/jobs/${encodeURIComponent(jobId)}/video`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export class RenderUploadError extends Error {
   constructor(message, code, options) {
     super(message, options);
@@ -99,7 +126,7 @@ export function uploadRenderSource(uploadUrl, file, {
     const expiryMs = expiresAt ? Date.parse(expiresAt) : Number.NaN;
     if (Number.isFinite(expiryMs) && Date.now() >= expiryMs) {
       reject(new RenderUploadError(
-        'The signed upload URL expired before the upload could start. The job is still awaiting_upload -- retry to get a fresh URL for the same job.',
+        'The upload link ended before the upload could start. Try again to get a new one.',
         'upload_url_expired',
       ));
       return;
@@ -131,14 +158,14 @@ export function uploadRenderSource(uploadUrl, file, {
     const uploadFailure = () => {
       if (expiredOrRejected()) {
         return new RenderUploadError(
-          'The signed upload URL expired or was rejected by storage. The job is still awaiting_upload -- retry to get a fresh URL for the same job.',
+          'Storage refused the upload link, or it ended. Try again to get a new one.',
           'upload_url_expired',
         );
       }
       return new RenderUploadError(
         xhr.status
-          ? `Object storage rejected the upload (${xhr.status}). The job remains awaiting_upload.`
-          : 'The connection to object storage was interrupted. The job remains awaiting_upload and was not submitted.',
+          ? `Storage refused the upload (${xhr.status}).`
+          : 'The connection to storage was interrupted, so the upload is not finished.',
         'upload_failed',
       );
     };
@@ -156,7 +183,7 @@ export function uploadRenderSource(uploadUrl, file, {
     };
     xhr.onerror = () => fail(uploadFailure());
     xhr.onabort = () => fail(new RenderUploadError(
-      'The upload was cancelled. The job remains awaiting_upload and was not submitted.',
+      'The upload was cancelled.',
       'upload_cancelled',
     ));
 
@@ -185,8 +212,8 @@ export function confirmRenderUpload(jobId) {
   });
 }
 
-export function listRenderJobs() {
-  return renderRequest('/render/jobs');
+export function listRenderJobs(projectId) {
+  return renderRequest(`/render/jobs${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ''}`);
 }
 
 export function getRenderJob(jobId) {

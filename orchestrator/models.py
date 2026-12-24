@@ -104,6 +104,19 @@ class Metrics(Strict):
     # correctly leaves those nodes unmatched rather than guessing a version for
     # them.
     blender_version: str | None = Field(default=None, max_length=32)
+    # What that Blender can render with. See matching.py.
+    render_device: Literal["OPTIX", "CUDA", "HIP", "ONEAPI", "METAL", "CPU"] | None = None
+
+    # Live sessions: which installed launch profiles this machine can run, and
+    # the video encoder it proved works. Reports, not permissions: an operator
+    # still has to approve the machine (provider_nodes.session_eligible).
+    session_profiles: list[Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9-]{1,63}$")]] = Field(
+        default_factory=list, max_length=100
+    )
+    session_encoder: str | None = Field(default=None, max_length=64)
+
+    # Disk space the owner offers for customers' models. See deployments.py.
+    model_space_mb: int = Field(default=0, ge=0, le=100_000_000)
 
 
 class RegisterRequest(Strict):
@@ -138,11 +151,16 @@ class OwnedNodeView(BaseModel):
     gpu_utilisation_pct: int | None
     temperature_c: int | None
     ollama_reachable: bool
+    session_eligible: bool
+    session_profiles: list[str]
+    session_encoder: str | None
+    # Set while the machine is given no work because its last jobs all failed.
+    resting_until: datetime | None = None
 
 
 class ProviderWorkView(BaseModel):
     work_id: str
-    workload: Literal["inference", "render_frame"]
+    workload: Literal["inference", "render_frame", "session"]
     node_id: str
     status: Literal["claimed", "completed", "failed", "lease_expired", "cancelled"]
     claimed_at: datetime
@@ -274,6 +292,38 @@ class ChatCompletionRequest(Strict):
     temperature: float | None = Field(default=None, ge=0, le=2)
     max_tokens: int | None = Field(default=None, ge=1, le=4096)
     stream: bool = False
+
+
+MAX_EMBED_INPUTS = 64
+
+
+class EmbeddingRequest(Strict):
+    """OpenAI-compatible, so existing client libraries work unchanged."""
+
+    model: str = Field(min_length=1, max_length=255)
+    input: Annotated[str, Field(min_length=1, max_length=32_000)] | Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=32_000)]], Field(min_length=1, max_length=MAX_EMBED_INPUTS)
+    ]
+    # OpenAI's own Python client asks for base64 unless told otherwise.
+    encoding_format: Literal["float", "base64"] = "float"
+
+
+class EmbeddingItem(BaseModel):
+    object: Literal["embedding"] = "embedding"
+    index: int
+    embedding: list[float] | str
+
+
+class EmbeddingUsage(BaseModel):
+    prompt_tokens: int
+    total_tokens: int
+
+
+class EmbeddingResponse(BaseModel):
+    object: Literal["list"] = "list"
+    data: list[EmbeddingItem]
+    model: str
+    usage: EmbeddingUsage
 
 
 class ChatCompletionMessage(BaseModel):
@@ -416,9 +466,12 @@ class JobPayload(BaseModel):
     """What the agent is being asked to run."""
 
     model: str
-    messages: list[ChatMessage]
+    messages: list[ChatMessage] = []
     temperature: float | None = None
     max_tokens: int | None = None
+    # "embed" turns `input` into vectors instead of answering `messages`.
+    task: Literal["chat", "embed"] = "chat"
+    input: list[str] = []
 
 
 class JobOffer(BaseModel):
@@ -432,6 +485,8 @@ class JobOffer(BaseModel):
     # agent can abandon work it can no longer deliver, rather than finishing a
     # job whose lease expired and whose result will be rejected.
     lease_expires_at: datetime
+    # The same moment as a duration, so a wrong clock on the agent cannot matter.
+    expires_in_s: float | None = None
 
 
 class JobClaimResponse(BaseModel):
@@ -459,12 +514,13 @@ class JobResultRequest(Strict):
     status: str = Field(min_length=1, max_length=32)
 
     content: str = Field(default="", max_length=1_000_000)
+    # One vector per input, for "embed" jobs only.
+    embeddings: list[list[float]] | None = Field(default=None, max_length=MAX_EMBED_INPUTS)
     finish_reason: str = Field(default="stop", max_length=32)
 
     # Counted by the runtime, reported as evidence. NOT a billing figure.
-    # Turning these into money is metering, which is hand-built under ADR 0002
-    # and lives in agent/core/meter.py -- currently NotImplementedError. The
-    # bounds are sanity limits on a number parsed out of another process's
+    # _settle_inference in main.py caps them before anything is charged. The
+    # bounds here are sanity limits on a number parsed out of another process's
     # JSON, in the same spirit as the GPU metrics above.
     prompt_tokens: int = Field(default=0, ge=0, le=10_000_000)
     completion_tokens: int = Field(default=0, ge=0, le=10_000_000)
@@ -546,6 +602,8 @@ OUTPUT_MAGIC: dict[str, tuple[bytes, ...]] = {
     # OpenEXR's magic number, 20000630 little-endian. Both orderings are listed
     # because the specification fixes the value and not the file's endianness.
     "exr": (b"\x76\x2f\x31\x01", b"\x01\x31\x2f\x76"),
+    # The box length comes first and varies with the brands listed in it.
+    "mp4": tuple(bytes((0, 0, 0, size)) + b"ftyp" for size in range(16, 68, 4)),
 }
 
 # How many bytes to fetch to perform that check. The longest magic above is
@@ -558,8 +616,8 @@ OUTPUT_MAGIC_BYTES = 16
 BLENDER_VERSION = Field(pattern=r"^\d{1,2}\.\d{1,2}(\.\d{1,2})?$")
 
 
-class RenderJobCreateRequest(Strict):
-    """A submission. Returns an upload URL; it does not carry the file."""
+class RenderOptions(Strict):
+    """What to render and how, wherever the file comes from."""
 
     blender_version: str = BLENDER_VERSION
 
@@ -572,18 +630,19 @@ class RenderJobCreateRequest(Strict):
     frame_start: int = Field(ge=0, le=1_048_574)
     frame_end: int = Field(ge=0, le=1_048_574)
 
-    # No mp4. Muxing frames into a video is a step that runs after every frame
-    # lands, and nothing performs it. Accepting the format and delivering
-    # stills would be the silent kind of wrong; rejecting it is the loud kind.
+    # No mp4. A video is a second job, made from the finished PNG frames by
+    # POST /v1/render/jobs/{id}/video.
     output_format: Literal["png", "exr"]
 
-    # What the client says it is about to upload, used to refuse an obviously
-    # oversized job before a URL is minted. Verified after the fact.
-    source_bytes: int = Field(ge=1, le=MAX_SOURCE_BYTES)
-
-    # The customer's stated ceiling. Recorded, not enforced -- there is no
-    # metering to enforce it against. See render_jobs.spending_limit_usd.
+    # The most this job may cost. _settle_frame stops the job when it is reached.
     spending_limit_usd: float | None = Field(default=None, ge=0, le=100_000)
+
+    # Locks the price and caps the limit at the quote's maximum. See quotes.py.
+    quote_id: str | None = Field(default=None, min_length=4, max_length=80)
+
+    # Only machines with at least this much usable graphics memory get the job.
+    # Zero means any machine, including one with no graphics card.
+    min_vram_mb: int = Field(default=0, ge=0, le=1_000_000)
 
     @field_validator("frame_end")
     @classmethod
@@ -601,6 +660,45 @@ class RenderJobCreateRequest(Strict):
                 f"this range is {value - start + 1}"
             )
         return value
+
+
+class RenderJobCreateRequest(RenderOptions):
+    """A submission. Returns an upload URL; it does not carry the file."""
+
+    # What the client says it is about to upload, used to refuse an obviously
+    # oversized job before a URL is minted. Verified after the fact.
+    source_bytes: int = Field(ge=1, le=MAX_SOURCE_BYTES)
+
+
+class MediaOptions(Strict):
+    """Convert one video. The preset is a name; the agent builds the command."""
+
+    preset: Literal["mp4-1080p", "mp4-720p", "hevc-1080p", "upscale-2x"]
+    spending_limit_usd: float | None = Field(default=None, ge=0, le=100_000)
+
+
+class MediaJobCreateRequest(MediaOptions):
+    source_bytes: int = Field(ge=1, le=MAX_SOURCE_BYTES)
+
+
+# A job from a stored file starts at once. Chosen by the caller and sent again
+# on a retry, so a lost reply cannot start, and charge for, a second job.
+REQUEST_ID = Field(pattern=r"^[A-Za-z0-9_-]{16,64}$")
+
+
+class ProjectRenderRequest(RenderOptions):
+    request_id: str = REQUEST_ID
+
+
+class ProjectMediaRequest(MediaOptions):
+    request_id: str = REQUEST_ID
+
+
+class VideoFromFramesRequest(Strict):
+    """Join the frames of a finished PNG render."""
+
+    fps: Literal[24, 25, 30, 60]
+    spending_limit_usd: float | None = Field(default=None, ge=0, le=100_000)
 
 
 class RenderJobCreated(BaseModel):
@@ -646,10 +744,21 @@ class RenderJobView(BaseModel):
     frame_start: int
     frame_end: int
     output_format: str
+    # Set for a video conversion, where engine is "ffmpeg".
+    preset: str | None = None
+    # Set for a video made from another job's frames.
+    frames_job_id: str | None = None
+    project_id: str | None = None
+    # The project file it was made from. None once that file is deleted.
+    source_name: str | None = None
     frame_count: int
     frames_completed: int
     frames_failed: int
     frames_running: int
+    min_vram_mb: int = 0
+    # Online machines that could take this job. Only on the detail view of a
+    # render that still has work; None otherwise.
+    machines_online: int | None = None
     spending_limit_usd: float | None = None
     source_bytes: int | None = None
     error_code: str | None = None
@@ -703,11 +812,15 @@ class RenderFrameOffer(BaseModel):
     blender_version: str
     engine: str
     output_format: str
+    preset: str | None = None
 
     source_url: str
+    # Every frame in playing order, for a video made from a render.
+    frame_urls: list[str] | None = None
     output_url: str
 
     lease_expires_at: datetime
+    expires_in_s: float | None = None
 
 
 class RenderClaimResponse(BaseModel):
@@ -733,10 +846,8 @@ class RenderResultRequest(Strict):
     # upload produces exactly that report.
     output_bytes: int | None = Field(default=None, ge=0)
 
-    # Wall-clock, as measured by the agent. EVIDENCE, NOT A BILL. Turning this
-    # into an amount owed is metering, hand-built under ADR 0002, and
-    # agent/core/meter.py still raises NotImplementedError. Nothing downstream
-    # should read this as settled.
+    # Wall-clock, as measured by the agent. _settle_frame caps it by how long
+    # the frame was really held before anything is charged.
     render_seconds: float | None = Field(default=None, ge=0, le=86_400)
 
     error_code: str | None = Field(default=None, max_length=64)

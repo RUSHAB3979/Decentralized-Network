@@ -1,0 +1,23 @@
+# Only for machines that host live sessions. Everything else runs without it.
+#
+# Separate from requirements.txt because it is large (about 100 MB) and is not
+# in GPUProvider.exe: the packaged version is a folder of its own, built by
+# packaging/GPUStream.spec. It gives the agent no new reach: the stream talks to the
+# relay the orchestrator names, and to nothing else.
+#
+# These are the parts of gstreamer-bundle the stream uses. The bundle itself
+# also brings GTK and the GPL video encoders, and leaves its parts unpinned.
+#
+# Do not move to 1.28.10: it has a Windows build for Python 3.13 only, and the
+# agent runs on 3.11. To check a new version from any computer:
+#   uv pip compile agent/requirements-sessions.txt --only-binary :all: \
+#     --python-platform x86_64-pc-windows-msvc --python-version 3.11
+#
+# Windows only. On Linux, install GStreamer 1.24 or newer with its Python
+# bindings from the distribution, and point SESSION_PYTHON at a Python that can
+# import them.
+gstreamer-libs==1.28.9; sys_platform == "win32"
+gstreamer-plugins==1.28.9; sys_platform == "win32"
+gstreamer-plugins-libs==1.28.9; sys_platform == "win32"
+gstreamer-ext-runtime==1.28.9; sys_platform == "win32"
+gstreamer-python==1.28.9; sys_platform == "win32"

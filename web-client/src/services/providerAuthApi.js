@@ -55,6 +55,9 @@ export const fetchOwnedNodes = (token, signal) =>
 export const fetchProviderJobs = (token, signal) =>
   request('/jobs', { method: 'GET', token, signal });
 
+export const fetchEarnings = (token, signal) =>
+  request('/earnings', { method: 'GET', token, signal });
+
 export const revokeOwnedNode = (token, nodeId) =>
   request(`/nodes/${encodeURIComponent(nodeId)}`, { method: 'DELETE', token });
 

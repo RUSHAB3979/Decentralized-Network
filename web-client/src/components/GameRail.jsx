@@ -3,8 +3,8 @@ import { ArrowUpRight, BrainCircuit, Clapperboard, Gamepad2, MonitorUp } from 'l
 const WORKLOADS = [
     { name: 'Model APIs', body: 'Send prompts to open models through one API.', status: 'Working prototype', route: '/app/models', icon: BrainCircuit, tone: 'bg-white text-ink-950 hover:bg-ice', wide: true },
     { name: 'Blender renders', body: 'Upload a project and collect finished frames.', status: 'Pilot accounts', route: '/app/render', icon: Clapperboard, tone: 'bg-coral-500 text-ink-950 hover:bg-coral-400', wide: true },
-    { name: 'Workstations', body: 'A remote desktop with a strong GPU.', status: 'Planned', route: '/app/workstations', icon: MonitorUp, tone: 'bg-ink-900 text-white hover:bg-ink-850' },
-    { name: 'Cloud gaming', body: 'Streaming for approved titles.', status: 'Planned', route: '/app/gaming', icon: Gamepad2, tone: 'bg-ink-900 text-white hover:bg-ink-850' },
+    { name: 'Workstations', body: 'A creative app on a remote GPU, in your browser.', status: 'Pilot accounts', route: '/app/workstations', icon: MonitorUp, tone: 'bg-ink-900 text-white hover:bg-ink-850' },
+    { name: 'Cloud gaming', body: 'Streaming for approved titles.', status: 'Pilot accounts', route: '/app/gaming', icon: Gamepad2, tone: 'bg-ink-900 text-white hover:bg-ink-850' },
 ];
 const GameRail = () => (<section id="workloads" className="scroll-mt-16 bg-cobalt-500 text-white">
     <div className="shell py-[clamp(3.5rem,7vw,6rem)]">
