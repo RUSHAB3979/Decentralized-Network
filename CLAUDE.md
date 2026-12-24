@@ -1,6 +1,8 @@
 # Claude Code instructions — P2P Compute Marketplace
 
 ## Source of truth
+Project documents are kept outside this repository. Paths under `docs/` refer to a local copy that Git ignores; if it is missing, ask Rushab for it.
+
 Before substantial work, read `README.md`, `docs/adr/0002-generated-vs-handbuilt.md`, `docs/adr/0003-inference-beachhead.md`, and the relevant current plan/task document. ADR 0003 (inference beachhead) and ADR 0002 (generation boundary) supersede older gaming-first and "hand-write every backend line" text that still exists in historical documents.
 
 Use the repository's `startup-context` MCP to retrieve risks, standing rules, phases, roles, and indexed docs when useful. Verify consequential claims against the underlying tracked file.

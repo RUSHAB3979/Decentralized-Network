@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, relative } from 'node:path';
 import {
@@ -10,6 +10,7 @@ import {
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
 
 // ---------- Doc catalog: index every markdown file under docs/ ----------
+// The documents are kept outside the repository, so a fresh clone has no docs/.
 
 function listDocs(dir: string, out: Array<Record<string, unknown>> = []): Array<Record<string, unknown>> {
   for (const entry of readdirSync(dir)) {
@@ -34,7 +35,8 @@ function listDocs(dir: string, out: Array<Record<string, unknown>> = []): Array<
   return out;
 }
 
-const DOC_INDEX = listDocs(join(REPO_ROOT, 'docs'));
+const DOCS_DIR = join(REPO_ROOT, 'docs');
+const DOC_INDEX = existsSync(DOCS_DIR) ? listDocs(DOCS_DIR) : [];
 // Root-level strategy docs live outside docs/ — register them too
 for (const extra of ['README.md']) {
   const full = join(REPO_ROOT, extra);

@@ -28,7 +28,7 @@ Current working milestone is a **local rented-inference vertical slice**:
 Postgres stores provider heartbeats, the orchestrator issues customer API
 keys, and an authenticated chat request is routed to one configured provider's
 local Ollama model. This proves the flow on one machine; it is not yet a secure,
-internet-facing marketplace. See [docs/Tasks/tasks.md](docs/Tasks/tasks.md).
+internet-facing marketplace.
 
 ---
 
@@ -411,7 +411,6 @@ web-client/        React + Vite frontend            (live)
 services/          TypeScript baseline              (frozen)
 packages/contracts Zod schemas + shared types       (frozen)
 scripts/           developer tooling
-docs/              plans, roles, architecture, tasks
 ```
 
 ### The frozen TypeScript baseline
@@ -425,16 +424,13 @@ One contract difference matters right now: the TypeScript service returns
 returns `{status, db, version}`, and the frontend codes against the Python
 shape. Do not copy the TypeScript response.
 
-See [docs/PYTHON-FASTAPI-BACKEND-MIGRATION.md](docs/PYTHON-FASTAPI-BACKEND-MIGRATION.md)
-before changing or removing anything under `services/`.
+Ask the project owner before changing or removing anything under `services/`.
 
 ---
 
 ## Contributing
 
-Ownership is per-path in [.github/CODEOWNERS](.github/CODEOWNERS); who owns
-what and why is in [docs/ROLES.md](docs/ROLES.md) and
-[docs/TEAM-EXECUTION-PLAN.md](docs/TEAM-EXECUTION-PLAN.md).
+Ownership is per-path in [.github/CODEOWNERS](.github/CODEOWNERS).
 
 Work on a branch and open a PR — `main` requires the CI gate to be green.
 `scripts/ship.ps1` does push → open PR → queue auto-merge in one command:
@@ -454,18 +450,9 @@ A red PR merged by hand is how `main` broke on 2026-08-10.
 
 ## Documentation
 
-| Document | What it's for |
-|---|---|
-| [docs/Tasks/tasks.md](docs/Tasks/tasks.md) | Current milestone, task-by-task status |
-| [docs/TEAM-EXECUTION-PLAN.md](docs/TEAM-EXECUTION-PLAN.md) | Who does what, in what order, by when |
-| [docs/ROLES.md](docs/ROLES.md) | Role definitions and assignments |
-| [docs/PYTHON-FASTAPI-BACKEND-MIGRATION.md](docs/PYTHON-FASTAPI-BACKEND-MIGRATION.md) | Contract-first TypeScript → Python plan |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Component boundaries and sequence flows |
-| [docs/API.md](docs/API.md) | Endpoint reference and validation behaviour |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Runbook, Docker usage, security checklist |
-| [docs/UNIFIED-GPU-MARKETPLACE-PLAN.md](docs/UNIFIED-GPU-MARKETPLACE-PLAN.md) | Long-range product plan |
-| [docs/LEGAL-STARTER-INDIA.md](docs/LEGAL-STARTER-INDIA.md) | India compliance map |
-| [docs/LEGAL-SECURITY-REQUIREMENTS-INDIA.md](docs/LEGAL-SECURITY-REQUIREMENTS-INDIA.md) | Launch-readiness security controls |
+Plans, decisions (ADRs), runbooks and legal notes are kept outside this
+repository. Ask the project owner for a copy. Comments in the code that name a
+file under `docs/` mean that copy.
 
 ---
 

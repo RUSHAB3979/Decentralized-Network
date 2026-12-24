@@ -83,4 +83,7 @@ pgdata/
 
 # --- OS ---
 Thumbs.db
+
+# Project documents are kept outside the repository. A local copy or link may sit here.
+/docs
 .neon

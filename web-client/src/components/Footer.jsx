@@ -5,8 +5,8 @@ const app = (route) => import.meta.env.BASE_URL + '#' + route;
 // Only real destinations. A link that scrolls to the top is worse than no link.
 const COLS = [
     ['Run something', [['Model APIs', app('/app/models')], ['Blender renders', app('/app/render')], ['Workstations', app('/app/workstations')], ['Cloud gaming', app('/app/gaming')]]],
-    ['Share a GPU', [['Provider console', app('/provider')], ['Create a provider account', app('/provider/signup')], ['Provider app guide', `${REPO}/blob/main/docs/PROVIDER-APP.md`]]],
-    ['Project', [['Source on GitHub', REPO], ['API reference', `${REPO}/blob/main/docs/API.md`], ['Security notes', `${REPO}/blob/main/docs/security/README.md`]]],
+    ['Share a GPU', [['Provider console', app('/provider')], ['Create a provider account', app('/provider/signup')]]],
+    ['Project', [['Source on GitHub', REPO]]],
 ];
 const Footer = () => (<footer className="bg-ink-950 text-slate-300">
     <div className="shell grid gap-10 py-16 sm:grid-cols-2 lg:grid-cols-[1.5fr_1fr_1fr_1fr]">
