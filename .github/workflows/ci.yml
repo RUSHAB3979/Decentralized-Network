@@ -410,6 +410,9 @@ jobs:
           format: 'sarif'
           output: 'trivy-results.sarif'
           severity: 'CRITICAL,HIGH'
+          # In SARIF mode the action ignores `severity` unless this is set, so a
+          # moderate advisory with no released fix blocked every PR.
+          limit-severities-for-sarif: true
           exit-code: '1'
 
       - name: Upload Trivy results to GitHub Security
