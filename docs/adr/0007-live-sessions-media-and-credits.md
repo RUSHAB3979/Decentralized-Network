@@ -155,6 +155,8 @@ Set `BILLING_ENFORCED=true` only after giving pilot accounts credit. From then o
 
 ## Before calling it ready
 
+[Test on a Windows PC with an NVIDIA card](../runbooks/gaming-pc-tests.md) gives the steps for most of these.
+
 - [ ] The Windows CI job is green (credential store, Job Object, keys and clicks), and its list of skipped tests has been read.
 - [ ] The stream test runs on a Windows PC with an NVIDIA card.
 - [ ] Clicks land on target there with the screen set to 150%.
