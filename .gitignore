@@ -83,3 +83,4 @@ pgdata/
 
 # --- OS ---
 Thumbs.db
+.neon
