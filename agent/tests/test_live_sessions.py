@@ -83,6 +83,9 @@ class Recorder:
         self.log.append(("pad", *state))
         return True
 
+    def settle_pad(self):
+        self.settled = True
+
 
 @pytest.fixture
 def pad():
@@ -186,6 +189,101 @@ def test_a_controller_is_let_go_with_everything_else(pad):
     out.log.clear()
     assert not send(t="g", b=1, l=0, r=0, s=[0, 0, 0, 0])
     assert out.log == [RELEASED], "a controller reaches every program, not only the one in front"
+
+
+class Driver:
+    """Refuses like the real one: a refused state is forgotten."""
+
+    def __init__(self):
+        self.refuses, self.state, self.plugged_in = False, controls.PAD_REST, True
+
+    def send(self, *state):
+        if state != self.state:  # it accepts "no change" at any time
+            if self.refuses:
+                raise OSError(259, "no more data is available")
+            self.state = state
+
+    def close(self):
+        self.plugged_in = False
+
+
+@pytest.fixture
+def link(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(controls.time, "monotonic", lambda: clock[0])
+    driver = Driver()
+    made = controls.PadLink(lambda: driver)
+
+    def later(seconds):
+        clock[0] += seconds
+        made.settle()
+
+    return made, driver, later
+
+
+PUSHED = (0, 0, 0, (32767, 0, 0, 0))
+
+
+def test_a_refused_let_go_is_delivered_later(link):
+    """The browser sends it once. Lost, the character would run on for good."""
+    made, driver, later = link
+    made.set(*PUSHED)
+    driver.refuses = True
+    assert made.set(*controls.PAD_REST) is True and driver.state == PUSHED
+    later(0.02)
+    driver.refuses = False
+    later(0.02)
+    assert driver.state == controls.PAD_REST and made.works
+
+
+def test_only_the_newest_state_is_delivered(link):
+    made, driver, later = link
+    made.set(*PUSHED)
+    driver.refuses = True
+    made.set(1, 0, 0, (0, 0, 0, 0))
+    made.set(2, 0, 0, (0, 0, 0, 0))
+    driver.refuses = False
+    later(0.02)
+    assert driver.state == (2, 0, 0, (0, 0, 0, 0))
+
+
+def test_windows_gets_time_to_set_up_a_new_controller(link):
+    made, driver, later = link
+    driver.refuses = True
+    made.set(*controls.PAD_REST)  # accepted, and proves nothing
+    made.set(*PUSHED)
+    later(controls.PAD_SETUP_S - 1)
+    assert made.works and driver.plugged_in
+    driver.refuses = False
+    later(0.02)
+    assert driver.state == PUSHED
+
+
+@pytest.mark.parametrize(("worked_before", "patience"), [(False, controls.PAD_SETUP_S), (True, controls.PAD_REFUSED_S)])
+def test_a_controller_whose_driver_fails_is_unplugged_not_left_pushed(link, worked_before, patience):
+    made, driver, later = link
+    if worked_before:
+        made.set(*PUSHED)
+        later(3600)  # a long pause is not a refusal
+    driver.refuses = True
+    made.set(1, 0, 0, (0, 0, 0, 0))
+    later(patience + 0.1)
+    assert not driver.plugged_in and not made.works
+    assert made.set(*PUSHED) is False
+
+
+def test_a_missing_driver_is_reported_at_the_first_touch():
+    def plug_in():
+        raise OSError("not installed")
+
+    made = controls.PadLink(plug_in)
+    assert made.set(*PUSHED) is False and made.works is False
+
+
+def test_refused_states_are_tried_again_by_the_stream(pad):
+    out, _send = pad
+    controls.Gate(out).check_silence()
+    assert out.settled
 
 
 def test_the_driver_messages_have_the_layout_its_header_gives():

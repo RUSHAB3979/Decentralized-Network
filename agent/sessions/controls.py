@@ -12,6 +12,7 @@ import json
 import math
 import sys
 import time
+from collections.abc import Callable
 from typing import Protocol
 
 # KeyboardEvent.code -> PC set 1 scan code. 0x100 marks an extended key. Games
@@ -45,6 +46,10 @@ PAD_REST = (0, 0, 0, (0, 0, 0, 0))
 # The browser repeats a controller that is not at rest several times a second.
 # After this long without news it has frozen, with a stick still pushed.
 PAD_SILENCE_S = 1.0
+# How long the driver may refuse a controller's state before we call it broken.
+# Windows needs seconds to set up a controller it has never seen.
+PAD_SETUP_S = 15.0
+PAD_REFUSED_S = 2.0
 
 
 class Injector(Protocol):
@@ -56,6 +61,67 @@ class Injector(Protocol):
     def point(self, x: float, y: float) -> None: ...
     def wheel(self, steps: int) -> None: ...
     def pad(self, buttons: int, left: int, right: int, sticks: tuple[int, int, int, int]) -> bool: ...
+    def settle_pad(self) -> None: ...
+
+
+class PadLink:
+    """Brings the virtual controller to the newest state, and keeps trying.
+
+    The driver refuses a state, and forgets it, while Windows has not picked up
+    the last one or is still setting the controller up. That is normal. But a
+    refused "let go" is sent only once, so without this a stick stays pushed.
+    """
+
+    def __init__(self, plug_in: Callable[[], object]) -> None:
+        self._plug_in, self._device = plug_in, None
+        self._wanted: tuple | None = None
+        self._refused_at: float | None = None
+        self._ready = False
+        self.works = True
+
+    def set(self, *state) -> bool:
+        """False once this machine turned out to have no working controller."""
+        self._wanted = state
+        self.settle()
+        return self.works
+
+    def settle(self) -> None:
+        """Call often. Delivers what was refused before."""
+        if not self.works or self._wanted is None:
+            return
+        try:
+            # Plugged in at the first touch: many games switch their button
+            # hints to a controller as soon as one appears.
+            if self._device is None:
+                self._device = self._plug_in()
+        except OSError as exc:
+            self._give_up(exc)
+            return
+        try:
+            self._device.send(*self._wanted)
+        except OSError as exc:
+            now = time.monotonic()
+            if self._refused_at is None:
+                self._refused_at = now
+            if now - self._refused_at > (PAD_REFUSED_S if self._ready else PAD_SETUP_S):
+                self._give_up(exc)
+            return
+        # At rest proves nothing: the driver accepts a state that is no change
+        # without passing it on.
+        self._ready = self._ready or self._wanted != PAD_REST
+        self._wanted = self._refused_at = None
+
+    def _give_up(self, reason: OSError) -> None:
+        # The page then says that controllers do not work here.
+        print(f"[controls] no virtual controller: {reason}", file=sys.stderr)
+        self.works = False
+        self.close()
+
+    def close(self) -> None:
+        """Unplug it. Left plugged in, it would keep the last stick pushed."""
+        if self._device is not None:
+            self._device.close()
+            self._device = None
 
 
 class Gate:
@@ -158,6 +224,7 @@ class Gate:
 
     def check_silence(self) -> None:
         """Call often. Lets a controller go that its player's browser forgot."""
+        self._out.settle_pad()
         if self._pad_at is not None and time.monotonic() - self._pad_at > PAD_SILENCE_S:
             self._rest_pad()
 
@@ -227,8 +294,8 @@ if sys.platform == "win32":
 
         def __init__(self, window: int) -> None:
             self._window = window
-            self._pad: gamepad.VirtualPad | None = None
-            self.has_pads = gamepad.driver_path() is not None
+            self._pad = PadLink(gamepad.VirtualPad)
+            self._pad.works = gamepad.driver_path() is not None
 
         def allowed(self) -> bool:
             return _user32.GetForegroundWindow() == self._window
@@ -271,21 +338,11 @@ if sys.platform == "win32":
             self._mouse(0x0800, data=steps * 120)
 
         def pad(self, buttons: int, left: int, right: int, sticks: tuple[int, int, int, int]) -> bool:
-            if not self.has_pads:
-                return False
-            try:
-                # Plugged in at the first touch: many games switch their button
-                # hints to a controller as soon as one appears.
-                if self._pad is None:
-                    self._pad = gamepad.VirtualPad()
-                self._pad.send(buttons, left, right, sticks)
-            except OSError as exc:
-                # The page then says that controllers do not work here.
-                print(f"[controls] no virtual controller: {exc}", file=sys.stderr)
-                self.has_pads = False
-                # Left plugged in, it would keep the last stick pushed for good.
-                if self._pad is not None:
-                    self._pad.close()
-                    self._pad = None
-                return False
-            return True
+            return self._pad.set(buttons, left, right, sticks)
+
+        def settle_pad(self) -> None:
+            self._pad.settle()
+
+        @property
+        def has_pads(self) -> bool:
+            return self._pad.works

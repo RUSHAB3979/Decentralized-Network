@@ -311,7 +311,9 @@ jobs:
       - name: Pytest
         run: pytest -rs agent
       # What owners get is this folder, not the Python source.
+      # Also after a failed test, so one run shows both results.
       - name: Build the stream program and check that it is complete
+        if: ${{ !cancelled() }}
         run: |
           pip install pyinstaller==6.22.3
           pyinstaller --noconfirm --distpath dist packaging/GPUStream.spec
@@ -588,7 +590,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     if: always()
-    needs: [changes, contracts, orchestrator, provider-agent, web, python, docker, security, sbom, context-server, scripts, schema]
+    needs: [changes, contracts, orchestrator, provider-agent, web, python, python-windows, docker, security, sbom, context-server, scripts, schema]
     steps:
       - name: Report results
         run: |
@@ -598,6 +600,7 @@ jobs:
           echo "provider-agent=${{ needs.provider-agent.result }}"
           echo "web=${{ needs.web.result }}"
           echo "python=${{ needs.python.result }}"
+          echo "python-windows=${{ needs['python-windows'].result }}"
           echo "docker=${{ needs.docker.result }}"
           echo "security=${{ needs.security.result }}"
           echo "sbom=${{ needs.sbom.result }}"
@@ -607,7 +610,7 @@ jobs:
 
       - name: Fail if any required job failed or was cancelled
         run: |
-          JOBS="changes contracts orchestrator provider-agent web python docker security sbom context-server scripts schema"
+          JOBS="changes contracts orchestrator provider-agent web python python-windows docker security sbom context-server scripts schema"
           FAIL=0
           declare -A RESULTS=(
             [changes]="${{ needs.changes.result }}"
@@ -616,6 +619,7 @@ jobs:
             [provider-agent]="${{ needs.provider-agent.result }}"
             [web]="${{ needs.web.result }}"
             [python]="${{ needs.python.result }}"
+            [python-windows]="${{ needs['python-windows'].result }}"
             [docker]="${{ needs.docker.result }}"
             [security]="${{ needs.security.result }}"
             [sbom]="${{ needs.sbom.result }}"

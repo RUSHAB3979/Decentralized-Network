@@ -206,6 +206,8 @@ class _TestPicture:
         self._flip(bool(pressed))
         return True
 
+    def settle_pad(self) -> None: ...
+
 
 def can_capture() -> bool:
     """Whether one program's window and sound can be taken on their own here.
@@ -315,7 +317,7 @@ class Stream:
             raise RuntimeError("the capture or the encoder did not start")
         threading.Thread(target=self._move_frames, name="frames", daemon=True).start()
         self.GLib.timeout_add_seconds(STATS_EVERY_S, self._stats)
-        self.GLib.timeout_add(500, self._watch_controller)
+        self.GLib.timeout_add(20, self._watch_controller)
         try:
             self.loop.run()
         finally:

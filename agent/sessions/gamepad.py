@@ -21,6 +21,11 @@ _VERSION = 1
 _XBOX_360 = 0
 _MAX_PADS = 16
 _TIMEOUT_MS = 2000
+# What the driver says when Windows did not start the controller within a second,
+# and what versions before 1.17 say because they cannot wait. In both cases it is
+# plugged in and may still start. It must not be asked a second time: a request
+# that arrives while the first one is being cleaned up can crash Windows.
+_NOT_READY_YET = (483, 87)
 
 
 def _code(number: int) -> int:
@@ -127,7 +132,11 @@ if sys.platform == "win32":
             try:
                 self._call(CHECK_VERSION, Request(ctypes.sizeof(Request), _VERSION))
                 self._serial = self._plug_in()
-                self._call(WAIT_READY, Request(ctypes.sizeof(Request), self._serial))
+                try:
+                    self._call(WAIT_READY, Request(ctypes.sizeof(Request), self._serial))
+                except OSError as exc:
+                    if exc.winerror not in _NOT_READY_YET:
+                        raise
             except OSError:
                 self.close()
                 raise
@@ -160,6 +169,7 @@ if sys.platform == "win32":
             raise ctypes.WinError(error)
 
         def send(self, buttons: int, left: int, right: int, sticks: tuple[int, int, int, int]) -> None:
+            """Raises OSError when it was refused, which is often only "not now"."""
             self._call(SUBMIT, Report(ctypes.sizeof(Report), self._serial, buttons, left, right, (ctypes.c_int16 * 4)(*sticks)))
 
         def close(self) -> None:

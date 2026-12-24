@@ -124,6 +124,8 @@ The browser sends a controller's whole state, and the agent passes it to a virtu
 | How it could go wrong quietly | What prevents it | Test |
 |---|---|---|
 | A stick stays pushed after the browser froze or the connection dropped | The browser repeats a state that is not at rest. After a second without news the agent lets go | `test_a_controller_is_let_go_when_the_player_goes_silent` |
+| The driver refuses the one message that lets a stick go. It does that whenever Windows has not picked up the last state yet, and forgets the refused one | The newest state is kept and tried again every 20 ms | `test_a_refused_let_go_is_delivered_later` |
+| Windows needs longer than the driver's one second to set up a new controller, and it looks broken | It gets 15 seconds | `test_windows_gets_time_to_set_up_a_new_controller` |
 | The driver fails while a stick is pushed, and it stays pushed | The virtual controller is unplugged | `test_a_controller_whose_driver_fails_is_unplugged_not_left_pushed` |
 | The Guide button opens Windows' or Steam's menu over the game | It is never passed on | `test_a_controller_is_passed_on_without_its_guide_button` |
 | Another program on the PC reads the controller | Every program can. It is at rest whenever the game is not in front | `test_a_controller_is_let_go_with_everything_else` |

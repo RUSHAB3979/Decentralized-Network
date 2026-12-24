@@ -114,26 +114,6 @@ def test_a_pc_without_the_controller_driver_says_so_and_keeps_working(apps, monk
         gamepad.VirtualPad()
 
 
-def test_a_controller_whose_driver_fails_is_unplugged_not_left_pushed(apps, monkeypatch):
-    calls = []
-
-    class Failing:
-        def send(self, *state):
-            calls.append(state)
-            if len(calls) > 1:
-                raise OSError("the driver stopped answering")
-
-        def close(self):
-            calls.append("unplugged")
-
-    monkeypatch.setattr(gamepad, "driver_path", lambda: "somewhere")
-    monkeypatch.setattr(gamepad, "VirtualPad", Failing)
-    injector = controls.WindowsInjector(apps("game", CORAL).window)
-    assert injector.pad(0, 0, 0, (32767, 0, 0, 0)) is True
-    assert injector.pad(*controls.PAD_REST) is False
-    assert calls[-1] == "unplugged" and injector.has_pads is False
-
-
 class _Pad(gamepad.ctypes.Structure):
     """XINPUT_STATE: what a game reads."""
 
@@ -151,18 +131,40 @@ def _pads():
     return found
 
 
+def _what_windows_says():
+    """Whether Windows could set the controller up: status, problem and driver."""
+    command = r"Get-PnpDevice -InstanceId 'USB\VID_045E&PID_028E*' | ForEach-Object { $_.Status, $_.Problem, $_.Service -join ' ' }"
+    asked = subprocess.run(["powershell", "-NoProfile", "-Command", command], capture_output=True, text=True, timeout=60)
+    return " | ".join((asked.stdout + asked.stderr).split("\n")).strip()[:300]
+
+
 @pytest.mark.skipif(sys.platform != "win32" or gamepad.driver_path() is None, reason="the ViGEmBus driver is not installed")
 def test_a_game_sees_the_controller_and_it_is_gone_afterwards():
     before = len(_pads())
-    pad = gamepad.VirtualPad()
+    link = controls.PadLink(gamepad.VirtualPad)
+
+    def shows(*state):
+        link.settle()
+        return state in _pads()
+
+    pushed = (0x1000, 255, 0, (-32768, 32767, 0, 5))
     try:
-        pushed = (0x1000, 255, 0, (-32768, 32767, 0, 5))
-        pad.send(*pushed)
-        assert wait_for(lambda: pushed in _pads()), _pads()
-        pad.send(*controls.PAD_REST)
-        assert wait_for(lambda: pushed not in _pads())
+        assert link.set(*pushed), "the driver did not plug it in"
+        if not wait_for(lambda: shows(*pushed), controls.PAD_SETUP_S - 3):
+            found = _what_windows_says()
+            # Windows' own words for "I have no driver for this device".
+            if "FAILED_INSTALL" in found:
+                pytest.skip(f"this Windows has no Xbox controller driver: {found}")
+            pytest.fail(f"plugged in, but no game would see it: {found!r}, {_pads()}")
+        # Faster than Windows picks them up. The last one has to arrive.
+        for pressure in range(1, 200):
+            link.set(0, pressure, 0, (0, 0, 0, 0))
+        assert wait_for(lambda: shows(0, 199, 0, (0, 0, 0, 0))), _pads()
+        link.set(*controls.PAD_REST)
+        assert wait_for(lambda: not shows(0, 199, 0, (0, 0, 0, 0)))
+        assert link.works
     finally:
-        pad.close()
+        link.close()
     assert wait_for(lambda: len(_pads()) == before), "the controller stayed plugged in"
 
 
