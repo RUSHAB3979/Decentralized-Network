@@ -613,8 +613,8 @@ OUTPUT_MAGIC_BYTES = 16
 BLENDER_VERSION = Field(pattern=r"^\d{1,2}\.\d{1,2}(\.\d{1,2})?$")
 
 
-class RenderJobCreateRequest(Strict):
-    """A submission. Returns an upload URL; it does not carry the file."""
+class RenderOptions(Strict):
+    """What to render and how, wherever the file comes from."""
 
     blender_version: str = BLENDER_VERSION
 
@@ -630,10 +630,6 @@ class RenderJobCreateRequest(Strict):
     # No mp4. A video is a second job, made from the finished PNG frames by
     # POST /v1/render/jobs/{id}/video.
     output_format: Literal["png", "exr"]
-
-    # What the client says it is about to upload, used to refuse an obviously
-    # oversized job before a URL is minted. Verified after the fact.
-    source_bytes: int = Field(ge=1, le=MAX_SOURCE_BYTES)
 
     # The most this job may cost. _settle_frame stops the job when it is reached.
     spending_limit_usd: float | None = Field(default=None, ge=0, le=100_000)
@@ -663,12 +659,36 @@ class RenderJobCreateRequest(Strict):
         return value
 
 
-class MediaJobCreateRequest(Strict):
+class RenderJobCreateRequest(RenderOptions):
+    """A submission. Returns an upload URL; it does not carry the file."""
+
+    # What the client says it is about to upload, used to refuse an obviously
+    # oversized job before a URL is minted. Verified after the fact.
+    source_bytes: int = Field(ge=1, le=MAX_SOURCE_BYTES)
+
+
+class MediaOptions(Strict):
     """Convert one video. The preset is a name; the agent builds the command."""
 
     preset: Literal["mp4-1080p", "mp4-720p", "hevc-1080p"]
-    source_bytes: int = Field(ge=1, le=MAX_SOURCE_BYTES)
     spending_limit_usd: float | None = Field(default=None, ge=0, le=100_000)
+
+
+class MediaJobCreateRequest(MediaOptions):
+    source_bytes: int = Field(ge=1, le=MAX_SOURCE_BYTES)
+
+
+# A job from a stored file starts at once. Chosen by the caller and sent again
+# on a retry, so a lost reply cannot start, and charge for, a second job.
+REQUEST_ID = Field(pattern=r"^[A-Za-z0-9_-]{16,64}$")
+
+
+class ProjectRenderRequest(RenderOptions):
+    request_id: str = REQUEST_ID
+
+
+class ProjectMediaRequest(MediaOptions):
+    request_id: str = REQUEST_ID
 
 
 class VideoFromFramesRequest(Strict):
@@ -725,6 +745,9 @@ class RenderJobView(BaseModel):
     preset: str | None = None
     # Set for a video made from another job's frames.
     frames_job_id: str | None = None
+    project_id: str | None = None
+    # The project file it was made from. None once that file is deleted.
+    source_name: str | None = None
     frame_count: int
     frames_completed: int
     frames_failed: int

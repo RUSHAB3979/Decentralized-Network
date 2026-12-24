@@ -792,3 +792,55 @@ CREATE INDEX IF NOT EXISTS render_jobs_frames_job_idx ON render_jobs (frames_job
 -- ---------------------------------------------------------------------------
 ALTER TABLE provider_nodes ADD COLUMN IF NOT EXISTS render_device TEXT;
 ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS min_vram_mb INTEGER NOT NULL DEFAULT 0 CHECK (min_vram_mb >= 0);
+
+-- ---------------------------------------------------------------------------
+-- PROJECTS. A customer's files and the jobs made from them. See
+-- orchestrator/projects.py.
+--
+-- Deleting has two timestamps because it has two halves that can fail apart:
+-- the row here and the bytes in the bucket. delete_requested_at hides it and
+-- stops new work; deleted_at is written only after storage confirmed that the
+-- bytes are gone. A row between the two is unfinished, and the page says so.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS projects (
+    project_id          TEXT PRIMARY KEY,
+    user_id             TEXT        NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    name                TEXT        NOT NULL,
+    created_at          TIMESTAMPTZ NOT NULL,
+    delete_requested_at TIMESTAMPTZ,
+    deleted_at          TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS projects_user_idx ON projects (user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS project_files (
+    file_id             TEXT PRIMARY KEY,
+    project_id          TEXT        NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    -- For people to read. It never becomes part of a storage key or a command.
+    name                TEXT        NOT NULL,
+    kind                TEXT        NOT NULL CHECK (kind IN ('blend', 'video')),
+    object_key          TEXT        NOT NULL UNIQUE,
+    -- What the customer said, and what storage measured. See render_jobs.
+    declared_bytes      BIGINT      NOT NULL CHECK (declared_bytes > 0),
+    bytes               BIGINT,
+    created_at          TIMESTAMPTZ NOT NULL,
+    uploaded_at         TIMESTAMPTZ,
+    -- When the newest upload link stops working. Deleting a file cannot take
+    -- its link back, so a deleted row keeps this, and keeps counting towards
+    -- the quota, until the object was deleted once more after that moment.
+    upload_expires_at   TIMESTAMPTZ,
+    delete_requested_at TIMESTAMPTZ,
+    deleted_at          TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS project_files_project_idx ON project_files (project_id, created_at);
+
+ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS project_id TEXT REFERENCES projects(project_id);
+ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS source_file_id TEXT REFERENCES project_files(file_id);
+CREATE INDEX IF NOT EXISTS render_jobs_project_idx ON render_jobs (project_id, created_at DESC) WHERE project_id IS NOT NULL;
+
+-- A job from a stored file starts, and costs money, on the first request. The
+-- caller's own id makes a repeated request return that job, not a second one.
+ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS request_id TEXT;
+ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS request_hash TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS render_jobs_request_idx ON render_jobs (user_id, request_id) WHERE request_id IS NOT NULL;
+
+ALTER TABLE render_frames ADD COLUMN IF NOT EXISTS output_deleted_at TIMESTAMPTZ;

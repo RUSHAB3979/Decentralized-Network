@@ -5,6 +5,7 @@ import {
   Download,
   FileArchive,
   Film,
+  FolderOpen,
   LoaderCircle,
   RefreshCw,
   Square,
@@ -177,10 +178,12 @@ export default function RenderJobDetailPage({ jobId, onNavigate }) {
         <div className="flex flex-wrap items-start justify-between gap-5">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-3"><RenderStatusBadge status={job.status} />{!terminal && <span className="text-[13px] font-medium text-slate-400">Refreshing every {RENDER_POLL_INTERVAL_MS / 1000}s</span>}</div>
-            <h1 className="mt-4 break-all font-mono text-lg text-slate-100 sm:text-2xl">{job.job_id}</h1>
+            {job.source_name && <p className="mt-4 break-words text-lg font-semibold text-slate-100">{job.source_name}</p>}
+            <h1 className={job.source_name ? 'mt-1 break-all font-mono text-sm text-slate-400' : 'mt-4 break-all font-mono text-lg text-slate-100 sm:text-2xl'}>{job.job_id}</h1>
             <p className="mt-3 text-sm leading-6 text-slate-400">{renderStatusMessage(job)}</p>
           </div>
           <div className="flex flex-wrap gap-3">
+            {job.project_id && <button type="button" onClick={() => onNavigate(`/app/projects/${job.project_id}`)} className="inline-flex items-center gap-2 rounded-lg border border-white/12 px-4 py-2.5 text-sm text-slate-300 hover:text-white"><FolderOpen className="h-3.5 w-3.5" /> Open project</button>}
             <button type="button" onClick={() => setRefreshKey((value) => value + 1)} className="inline-flex items-center gap-2 rounded-lg border border-white/12 px-4 py-2.5 text-sm text-slate-400 hover:text-white"><RefreshCw className="h-3.5 w-3.5" /> Refresh</button>
             {!terminal && <button type="button" disabled={cancelling} onClick={cancel} className="inline-flex items-center gap-2 rounded-lg border border-red-300/20 bg-red-300/[0.04] px-4 py-2.5 text-sm text-red-200 hover:text-red-100 disabled:opacity-50">{cancelling ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3.5 w-3.5" />}{cancelling ? 'Cancelling…' : 'Cancel job'}</button>}
           </div>

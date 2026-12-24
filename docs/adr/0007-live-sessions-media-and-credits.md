@@ -65,6 +65,28 @@ A render asks for a minimum amount of graphics memory (`min_vram_mb`, 0 for any 
 
 Limits: memory size is known only for NVIDIA cards, so other cards get only "any machine" jobs. A machine reports its own size, and nothing proves it. A frame that runs out of memory fails and is not moved to a bigger machine.
 
+## Projects
+
+A project keeps a customer's files, the jobs made from them and their cost together. A file is uploaded once and can be rendered many times. The files, limits and deletion are in `orchestrator/projects.py`; jobs start in `_job_from_file` in `orchestrator/main.py`.
+
+| How it could go wrong quietly | What prevents it | Test |
+|---|---|---|
+| Deletion fails halfway and looks finished | `deleted_at` is written only after storage confirms every object. Until then the page says so and offers to finish | `test_a_deletion_that_storage_refused_is_not_called_done` |
+| A file disappears while a machine still needs it | Deletion is refused while any job could use it, and for ten minutes after a lost machine's lease | `test_nothing_is_deleted_under_a_machine_that_is_working` |
+| A frame that was refused stays in storage | The place of every frame is deleted, not only of finished ones | `test_deleting_a_project_removes_every_object_but_not_the_bill` |
+| A deleted file's upload link is used as free storage | Its space stays taken until the link has ended and the object was deleted a second time | `test_an_old_upload_link_is_not_free_storage` |
+| Two uploads at once pass the quota together | Both take the same lock on the customer | `test_the_quota_holds_when_two_uploads_ask_together` |
+| A lost reply starts, and charges for, a second job | The browser sends its own `request_id`, and a repeat returns the first job | `test_a_repeated_request_is_one_job_and_one_bill` |
+| Half an animation shows a newer scene | A finished upload never gets a new link. A new version is a new file | `test_a_finished_file_can_never_be_uploaded_over` |
+| Deleting deadlocks with a machine that is reporting a frame | Deletion never waits for a locked frame. It answers "still in use" | `test_deleting_never_waits_for_a_machine_that_is_taking_a_frame` |
+
+Limits:
+- Until the first upload link ends (one hour), its owner can still replace their own finished file with another of the same size.
+- A file's size is checked, but its content is not hashed.
+- The quota counts uploaded files, not rendered frames.
+- Nothing expires on its own, and jobs outside a project cannot be deleted by the customer. How long to keep files is still open (Y13).
+- Deleting a project keeps its charges and job records, without the project and file names.
+
 ## What this does not do
 
 - **It is not a sandbox.** A Windows Job Object stops leftovers, not attacks. [The accepted design](../security/render-sandbox-design.md) needs a full virtual machine with its own GPU, on certified hardware. Until then the per-account and per-machine approval gates stay.
@@ -73,7 +95,7 @@ Limits: memory size is known only for NVIDIA cards, so other cards get only "any
 - Game controllers are not supported. A launcher that hands over to a program already running, such as Steam, looks like the game closed.
 - Games need Windows 10 version 2004 or newer, to take one program's picture and sound without the rest of the PC. Microsoft promises the sound part only from build 20348 (Windows 11). A PC that cannot do it offers the stream test and nothing else.
 - The packaged `.exe` does not include GStreamer, so it offers no live sessions yet. Run the agent from source for the pilot.
-- Not built: customer-requested model deployments, projects, AI upscaling, real payments and payouts.
+- Not built: customer-requested model deployments, AI upscaling, real payments and payouts.
 
 ## Turning it on
 
@@ -82,7 +104,7 @@ Deploy the orchestrator **before** any new agent, because older servers refuse t
 1. Run a [coturn](https://github.com/coturn/coturn) relay with `use-auth-secret`. Set `TURN_URLS` and `TURN_STATIC_SECRET` on the orchestrator. Without them, sessions are refused with an explanation.
 2. On the provider's PC, use Python 3.11 and install `agent/requirements.txt` and `agent/requirements-sessions.txt`. Install FFmpeg if it should convert videos.
 3. Approve the machine and the customer with the `/v1/operator/...` endpoints. Your own account needs `is_operator` set in the database.
-4. For renders and videos, build the web app with `VITE_RENDER_STORAGE_ORIGIN` set to the address in `RENDER_STORAGE_ENDPOINT`, without a path. Without it the browser blocks every upload. The bucket must also allow `PUT` from the web app's address in its CORS settings.
+4. For renders and videos, build the web app with `VITE_RENDER_STORAGE_ORIGIN` set to the address in `RENDER_STORAGE_ENDPOINT`, without a path. Without it the browser blocks every upload. The bucket must also allow `PUT` from the web app's address in its CORS settings. The storage key needs permission to delete objects, or projects can never be deleted. `PROJECT_STORAGE_GB` sets how much each customer may keep (10 unless set).
 5. Start the stream test from **Cloud gaming** and use **Measure delay**.
 
 Set `BILLING_ENFORCED=true` only after giving pilot accounts credit. From then on a customer with no credit gets HTTP 402.

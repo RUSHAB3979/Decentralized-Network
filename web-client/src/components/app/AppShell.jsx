@@ -4,6 +4,7 @@ import {
   Bell,
   BrainCircuit,
   Clapperboard,
+  FolderOpen,
   Gamepad2,
   LayoutDashboard,
   Menu,
@@ -17,6 +18,7 @@ import Logo from '../Logo';
 
 const NAV_ITEMS = [
   { label: 'Overview', route: '/app', icon: LayoutDashboard },
+  { label: 'Projects', route: '/app/projects', icon: FolderOpen },
   { label: 'Render & media', route: '/app/render', icon: Clapperboard },
   { label: 'Model APIs', route: '/app/models', icon: BrainCircuit },
   { label: 'Workstations', route: '/app/workstations', icon: MonitorUp },

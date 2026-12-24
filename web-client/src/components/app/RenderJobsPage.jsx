@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
-  ChevronRight,
   Clapperboard,
   LoaderCircle,
   Plus,
@@ -13,14 +12,7 @@ import {
   listRenderJobs,
   RENDER_POLL_INTERVAL_MS,
 } from '../../services/renderApi';
-import {
-  formatRenderDate,
-  frameProgressText,
-  RenderStatusBadge,
-  isVideo,
-  renderStatusMessage,
-  workloadText,
-} from './renderJobUi';
+import RenderJobCard from './RenderJobCard';
 
 export default function RenderJobsPage({ onNavigate }) {
   const [jobs, setJobs] = useState([]);
@@ -101,20 +93,7 @@ export default function RenderJobsPage({ onNavigate }) {
       ) : jobs.length > 0 ? (
         <div className="mt-6 space-y-3">
           {jobs.map((job) => (
-            <button key={job.job_id} type="button" onClick={() => onNavigate(`/app/render/jobs/${job.job_id}`)} className="group w-full rounded-xl border border-white/12 bg-ink-900 p-5 text-left transition-colors hover:border-cyan-300/20 hover:bg-cyan-300/[0.025] sm:p-6">
-              <div className="flex flex-wrap items-start justify-between gap-4">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-3"><RenderStatusBadge status={job.status} /><span className="text-[13px] font-medium text-slate-400">{isVideo(job) ? 'Video' : `${job.frame_count} frames · ${job.output_format}`}</span></div>
-                  <p className="mt-4 break-all font-mono text-sm text-slate-300">{job.job_id}</p>
-                  <p className="mt-2 text-sm text-slate-400">Submitted {formatRenderDate(job.created_at)} · {workloadText(job)}</p>
-                </div>
-                <ChevronRight className="h-4 w-4 shrink-0 text-slate-400 transition-transform group-hover:translate-x-0.5 group-hover:text-cyan-300" />
-              </div>
-              <div className="mt-5 grid gap-3 border-t border-white/12 pt-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-                <div><p className="text-[13px] font-medium text-slate-400">Progress</p><p className="mt-2 text-sm text-slate-300">{frameProgressText(job)}</p></div>
-                <div><p className="text-[13px] font-medium text-slate-400">Current state</p><p className="mt-2 text-sm text-slate-400">{renderStatusMessage(job)}</p></div>
-              </div>
-            </button>
+            <RenderJobCard key={job.job_id} job={job} onNavigate={onNavigate} />
           ))}
         </div>
       ) : null}

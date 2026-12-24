@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 import psycopg
 from fastapi import HTTPException, Request
 
-from orchestrator import auth, db, inference, limits
+from orchestrator import auth, db, inference, limits, storage
 
 
 def ttl() -> timedelta:
@@ -290,3 +290,41 @@ def authenticate_node(
         "issued_at": credential["issued_at"] if credential else None,
         "provider_account_id": credential["provider_account_id"] if credential else None,
     }
+
+
+def render_storage():
+    """The bucket, or a 503 that names the missing variable.
+
+    StorageNotConfigured is turned into 503 rather than 500 for the same reason
+    db.NotConfigured is: the request is not malformed and the caller did nothing
+    wrong. Somebody has not finished setting the deployment up, and the message
+    has to say which variable so that person can act on it.
+    """
+    try:
+        return storage.bucket()
+    except storage.StorageNotConfigured as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"render storage is not configured: {exc}",
+        ) from exc
+
+
+def require_render_enabled(user_row: dict) -> None:
+    """The customer half of the gate.
+
+    403 with an explicit reason rather than pretending the feature does not
+    exist. During the pilot this is expected to be the common answer, and a
+    customer who hits it needs to know it is a deliberate restriction and not a
+    fault.
+    """
+    if not user_row.get("render_enabled"):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "rendering is limited to accounts enabled for the pilot. "
+                "A .blend file can execute embedded code on the provider's "
+                "machine, and the sandbox that would contain it is not built "
+                "yet, so render jobs run only on hardware whose owner has "
+                "explicitly opted in."
+            ),
+        )

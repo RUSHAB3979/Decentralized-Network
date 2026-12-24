@@ -23,6 +23,7 @@ import {
   reissueRenderUploadUrl,
   uploadRenderSource,
 } from '../../services/renderApi';
+import { convertProjectFile, getProjectFile, renderProjectFile } from '../../services/projectApi';
 import GpuSizePicker from './GpuSizePicker';
 import RenderQuote from './RenderQuote';
 import {
@@ -120,7 +121,9 @@ const SubmissionState = ({ submission, file, onNavigate, onReset, onRetryConfirm
   );
 };
 
-const RenderJobPage = ({ onNavigate }) => {
+// With `fileId` the job is made from a file already in a project, so there is
+// nothing to upload and the job starts as soon as it is submitted.
+const RenderJobPage = ({ fileId, onNavigate }) => {
   const [kind, setKind] = useState('blender');
   const [preset, setPreset] = useState('mp4-1080p');
   const [file, setFile] = useState(null);
@@ -135,7 +138,36 @@ const RenderJobPage = ({ onNavigate }) => {
   const [submission, setSubmission] = useState(INITIAL_SUBMISSION);
   const uploadController = useRef(null);
 
+  const [stored, setStored] = useState(null);
+  const [storedError, setStoredError] = useState('');
+  const lastRequest = useRef({ body: '', id: '' });
+
   useEffect(() => () => uploadController.current?.abort(), []);
+  useEffect(() => {
+    if (!fileId) return undefined;
+    let mounted = true;
+    getProjectFile(fileId).then((found) => {
+      if (!mounted) return;
+      setStored(found);
+      setKind(found.kind === 'video' ? 'video' : 'blender');
+    }).catch((requestError) => { if (mounted) setStoredError(requestError.message); });
+    return () => { mounted = false; };
+  }, [fileId]);
+
+  const submitStored = async (options) => {
+    // The same settings keep the same id. If the reply was lost, pressing the
+    // button again finds the job that already started.
+    const body = JSON.stringify(options);
+    if (lastRequest.current.body !== body) lastRequest.current = { body, id: crypto.randomUUID() };
+    setSubmission({ ...INITIAL_SUBMISSION, phase: 'creating' });
+    try {
+      const start = stored.kind === 'video' ? convertProjectFile : renderProjectFile;
+      const job = await start(fileId, { ...options, request_id: lastRequest.current.id });
+      onNavigate(`/app/render/jobs/${job.job_id}`);
+    } catch (requestError) {
+      setSubmission({ ...INITIAL_SUBMISSION, phase: 'error', failedStep: 'create', error: requestError.message });
+    }
+  };
 
   const frameCount = useMemo(() => {
     const start = Number(frameStart) || 1;
@@ -151,7 +183,7 @@ const RenderJobPage = ({ onNavigate }) => {
 
   const submit = async (event) => {
     event.preventDefault();
-    if (!file) return;
+    if (fileId ? !stored : !file) return;
 
     const start = Number(frameStart);
     const end = Number(frameEnd);
@@ -165,26 +197,27 @@ const RenderJobPage = ({ onNavigate }) => {
       return;
     }
 
+    const options = video ? { preset, spending_limit_usd: limit } : {
+      blender_version: version,
+      engine,
+      frame_start: start,
+      frame_end: end,
+      output_format: output,
+      spending_limit_usd: limit,
+      min_vram_mb: minVram,
+      ...(quote ? { quote_id: quote.quote_id } : {}),
+    };
+    if (fileId) {
+      await submitStored(options);
+      return;
+    }
+
     let createdJob = null;
     let uploadFinished = false;
     setSubmission({ ...INITIAL_SUBMISSION, phase: 'creating' });
 
     try {
-      const payload = video ? {
-        preset,
-        source_bytes: file.size,
-        spending_limit_usd: limit,
-      } : {
-        blender_version: version,
-        engine,
-        frame_start: start,
-        frame_end: end,
-        output_format: output,
-        source_bytes: file.size,
-        spending_limit_usd: limit,
-        min_vram_mb: minVram,
-        ...(quote ? { quote_id: quote.quote_id } : {}),
-      };
+      const payload = { ...options, source_bytes: file.size };
       // The 202 response intentionally contains only upload coordination data.
       // Retain the submitted fields locally so the in-progress and failed-upload
       // states can still describe the job before the full view is available.
@@ -296,12 +329,22 @@ const RenderJobPage = ({ onNavigate }) => {
   }
 
   const creating = submission.phase === 'creating';
+  const ready = fileId ? stored?.status === 'ready' : Boolean(file);
+
+  if (fileId && !stored) {
+    return (
+      <div className="mx-auto max-w-[1380px] px-4 py-7 sm:px-7 lg:px-9 lg:py-10">
+        <button type="button" onClick={() => onNavigate('/app/projects')} className="flex items-center gap-2 text-sm font-medium text-slate-400 hover:text-white"><ArrowLeft className="h-3.5 w-3.5" /> All projects</button>
+        <p role={storedError ? 'alert' : undefined} className="mt-8 text-sm text-slate-300">{storedError || 'Loading file…'}</p>
+      </div>
+    );
+  }
 
   return (
     <div className="mx-auto max-w-[1380px] px-4 py-7 sm:px-7 lg:px-9 lg:py-10">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <button type="button" onClick={() => onNavigate('/app')} className="flex items-center gap-2 text-sm font-medium text-slate-400 transition-colors hover:text-white">
-          <ArrowLeft className="h-3.5 w-3.5" /> Marketplace overview
+        <button type="button" onClick={() => onNavigate(stored ? `/app/projects/${stored.project_id}` : '/app')} className="flex min-w-0 items-center gap-2 text-left text-sm font-medium text-slate-400 transition-colors hover:text-white">
+          <ArrowLeft className="h-3.5 w-3.5 shrink-0" /> <span className="truncate">{stored ? stored.project_name : 'Marketplace overview'}</span>
         </button>
         <button type="button" onClick={() => onNavigate('/app/render/jobs')} className="flex items-center gap-2 text-sm font-medium text-cyan-200 transition-colors hover:text-cyan-200">
           <List className="h-3.5 w-3.5" /> View render jobs
@@ -314,16 +357,16 @@ const RenderJobPage = ({ onNavigate }) => {
             <Clapperboard className="h-3.5 w-3.5" /> Render and video
           </div>
           <h1 className="mt-3 display text-2xl  text-slate-100 sm:text-[2.1rem]">{kind === 'video' ? 'Convert a video' : 'Create a Blender render job'}</h1>
-          <p className="mt-3 max-w-2xl text-sm leading-6 text-slate-400">{kind === 'video' ? 'Upload a video and download it as an MP4 that plays almost everywhere. It is never enlarged, and location data is removed.' : 'Upload a packed project. Each frame is rendered separately, so one failed frame does not restart the rest.'}</p>
+          <p className="mt-3 max-w-2xl text-sm leading-6 text-slate-400">{kind === 'video' ? 'Get an MP4 that plays almost everywhere. It is never enlarged, and location data is removed.' : 'Each frame is rendered separately, so one failed frame does not restart the rest.'}</p>
         </div>
-        <span className="rounded-full border border-emerald-300/15 bg-emerald-300/[0.04] px-3 py-1.5 text-[13px] font-medium text-emerald-300">Live API · direct upload</span>
+        <span className="rounded-full border border-emerald-300/15 bg-emerald-300/[0.04] px-3 py-1.5 text-[13px] font-medium text-emerald-300">{fileId ? 'No upload needed' : 'Live API · direct upload'}</span>
       </div>
 
-      <div role="group" aria-label="Kind of job" className="mt-7 inline-flex rounded-full bg-ink-900 p-1">
+      {!fileId && <div role="group" aria-label="Kind of job" className="mt-7 inline-flex rounded-full bg-ink-900 p-1">
         {[['blender', 'Blender render'], ['video', 'Convert a video']].map(([id, label]) => (
           <button key={id} type="button" aria-pressed={kind === id} disabled={creating} onClick={() => { setKind(id); setFile(null); }} className={`rounded-full px-5 py-2.5 text-sm font-semibold transition-colors ${kind === id ? 'bg-white text-ink-950' : 'text-slate-300 hover:text-white'}`}>{label}</button>
         ))}
-      </div>
+      </div>}
 
       <form onSubmit={submit} className="mt-6 grid gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
         <div className="space-y-5">
@@ -332,12 +375,21 @@ const RenderJobPage = ({ onNavigate }) => {
               <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-cyan-300/15 bg-cyan-300/[0.04] text-cyan-300"><HardDriveUpload className="h-4 w-4" /></span>
               <div><h2 className="text-sm font-medium text-slate-100">{kind === 'video' ? 'Video file' : 'Project file'}</h2><p className="mt-1 text-sm text-slate-400">{kind === 'video' ? 'MP4, MOV, MKV, WebM, AVI or MXF, up to 2 GB.' : 'Use a packed Blender project with all external assets included.'}</p></div>
             </div>
+            {stored ? (
+              <div className="mt-5 rounded-xl border border-white/12 bg-ink-950 p-5">
+                <p className="break-words text-[15px] font-medium text-slate-200">{stored.name}</p>
+                <p className="mt-1 text-sm text-slate-400">{formatBytes(stored.bytes)} · already in storage</p>
+                {!ready && <p role="alert" className="mt-3 text-sm text-amber-200">This file did not finish uploading.</p>}
+              </div>
+            ) : (<>
             <label className="mt-5 flex min-h-44 cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.12] bg-black/15 px-5 text-center transition-colors hover:border-cyan-300/30 hover:bg-cyan-300/[0.025]">
               <input key={kind} type="file" accept={kind === 'video' ? 'video/*,.mkv,.mxf' : '.blend'} required className="sr-only" onChange={(event) => setFile(event.target.files?.[0] || null)} />
               <FileArchive className="h-7 w-7 text-slate-400" />
               <p className="mt-3 text-sm font-medium text-slate-300">{file ? file.name : kind === 'video' ? 'Choose a video' : 'Choose a .blend project'}</p>
               <p className="mt-1 text-sm text-slate-400">{file ? `${formatBytes(file.size)} · ready for direct upload` : 'The selected file uploads directly to signed object storage'}</p>
             </label>
+            <p className="mt-3 text-sm leading-6 text-slate-400">Want to render it more than once? <button type="button" onClick={() => onNavigate('/app/projects')} className="font-semibold text-cyan-200 underline underline-offset-4 hover:text-white">Put it in a project</button> and upload it only one time.</p>
+            </>)}
           </section>
 
           <section className="rounded-xl border border-white/12 bg-ink-900 p-5 sm:p-6">
@@ -380,10 +432,10 @@ const RenderJobPage = ({ onNavigate }) => {
             <p className="mt-4 text-[13px] leading-5 text-slate-400">Finished work is charged in test credits, never above your limit. Failed work is free.</p>
             {kind === 'blender' && <RenderQuote frameCount={frameCount} quote={quote} onQuote={takeQuote} disabled={creating} />}
             <label className="app-field mt-5"><span>Hard spending limit</span><div className="relative"><span className="absolute left-3 top-1/2 -translate-y-1/2 text-sm text-slate-400">$</span><input type="number" min="0.01" step="0.01" value={spendingLimit} onChange={(event) => setSpendingLimit(event.target.value)} className="!pl-7" required /></div></label>
-            <button type="submit" disabled={!file || creating} className="group mt-5 flex w-full items-center justify-center gap-2 rounded-lg bg-coral-500 hover:bg-coral-400 px-4 py-3 text-sm font-semibold text-ink-950 transition-all hover:bg-white disabled:cursor-not-allowed disabled:opacity-35">
+            <button type="submit" disabled={!ready || creating} className="group mt-5 flex w-full items-center justify-center gap-2 rounded-lg bg-coral-500 hover:bg-coral-400 px-4 py-3 text-sm font-semibold text-ink-950 transition-all hover:bg-white disabled:cursor-not-allowed disabled:opacity-35">
               {creating ? <><LoaderCircle className="h-3.5 w-3.5 animate-spin" /> Creating job…</> : <>{kind === 'video' ? 'Convert video' : 'Submit render job'} <ChevronRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" /></>}
             </button>
-            {!file && <p className="mt-2 text-center text-[13px] text-slate-400">Choose a file to continue.</p>}
+            {!fileId && !file && <p className="mt-2 text-center text-[13px] text-slate-400">Choose a file to continue.</p>}
             {submission.phase === 'error' && submission.failedStep === 'create' && <p className="mt-3 rounded-lg border border-red-300/20 bg-red-300/[0.04] p-3 text-sm leading-5 text-red-200">{submission.error}</p>}
           </section>
 

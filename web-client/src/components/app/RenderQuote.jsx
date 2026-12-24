@@ -48,7 +48,7 @@ export default function RenderQuote({ frameCount, quote, onQuote, disabled }) {
         <label className="app-field mt-4"><span>Base it on</span>
           <select value={basis} onChange={change(setBasis)}>
             <option value={TYPED}>A time I type in</option>
-            {samples.map((job) => <option key={job.job_id} value={job.job_id}>{`${job.frame_count} ${job.engine} frame${job.frame_count === 1 ? '' : 's'}, ${formatRenderDate(job.created_at)}`}</option>)}
+            {samples.map((job) => <option key={job.job_id} value={job.job_id}>{`${job.source_name ? `${job.source_name}: ` : ''}${job.frame_count} ${job.engine} frame${job.frame_count === 1 ? '' : 's'}, ${formatRenderDate(job.created_at)}`}</option>)}
           </select>
         </label>
       )}

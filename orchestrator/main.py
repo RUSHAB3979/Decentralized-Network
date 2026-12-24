@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import math
 import os
@@ -29,6 +30,7 @@ from orchestrator import leases
 from orchestrator import ledger
 from orchestrator import limits
 from orchestrator import matching
+from orchestrator import projects
 from orchestrator import quotes
 from orchestrator import reliability
 from orchestrator import sessions
@@ -45,6 +47,8 @@ from orchestrator.deps import (
     node_credential as _node_credential,
     rate_limit as _rate_limit,
     record_provider_node_event as _record_provider_node_event,
+    render_storage as _render_storage,
+    require_render_enabled as _require_render_enabled,
     ttl,
     unauthorized as _unauthorized,
     unavailable as _unavailable,
@@ -52,6 +56,7 @@ from orchestrator.deps import (
     verify_node_credential as _verify_node_credential,
 )
 from orchestrator.liveness import liveness
+from orchestrator.render_state import FRAME_STATUS_SQL as _FRAME_STATUS_SQL
 from orchestrator.models import (
     MAX_JOB_TRANSFER_BYTES,
     MAX_OUTPUT_BYTES,
@@ -100,7 +105,10 @@ from orchestrator.models import (
     RenderClaimResponse,
     RenderFrameOffer,
     RenderFrameView,
+    ProjectMediaRequest,
+    ProjectRenderRequest,
     RenderJobCreateRequest,
+    RenderOptions,
     RenderJobCreated,
     RenderJobList,
     RenderJobView,
@@ -180,7 +188,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="orchestrator", version=VERSION, lifespan=lifespan)
-for _feature in (sessions, leases, billing, quotes, matching):
+for _feature in (sessions, leases, billing, quotes, matching, projects):
     app.include_router(_feature.router)
 
 # The browser UI runs on a separate development origin. Keep the default list
@@ -2170,66 +2178,6 @@ def _version_series(version: str) -> str:
     return f"{parts[0]}.{parts[1]}"
 
 
-def _render_storage():
-    """The bucket, or a 503 that names the missing variable.
-
-    StorageNotConfigured is turned into 503 rather than 500 for the same reason
-    db.NotConfigured is: the request is not malformed and the caller did nothing
-    wrong. Somebody has not finished setting the deployment up, and the message
-    has to say which variable so that person can act on it.
-    """
-    try:
-        return storage.bucket()
-    except storage.StorageNotConfigured as exc:
-        raise HTTPException(
-            status_code=503,
-            detail=f"render storage is not configured: {exc}",
-        ) from exc
-
-
-def _require_render_enabled(user_row: dict) -> None:
-    """The customer half of the gate.
-
-    403 with an explicit reason rather than pretending the feature does not
-    exist. During the pilot this is expected to be the common answer, and a
-    customer who hits it needs to know it is a deliberate restriction and not a
-    fault.
-    """
-    if not user_row.get("render_enabled"):
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "rendering is limited to accounts enabled for the pilot. "
-                "A .blend file can execute embedded code on the provider's "
-                "machine, and the sandbox that would contain it is not built "
-                "yet, so render jobs run only on hardware whose owner has "
-                "explicitly opted in."
-            ),
-        )
-
-
-# The derived status of one frame, as a SQL expression.
-#
-# DERIVED, NEVER SWEPT -- the rule this schema has now applied four times. A
-# frame whose lease has lapsed is claimable again the instant the lease passes,
-# with no background task involved, because a background task that dies leaves
-# every in-flight frame stuck in `claimed` forever and nothing raises.
-#
-# The `attempts >= max` arm is what stops that same derivation from stranding a
-# poisoned frame in a permanent "about to be retried" state: once it has used
-# its attempts it reads as failed, which is both true and terminal, and the job
-# containing it can finish.
-_FRAME_STATUS_SQL = """
-    CASE
-        WHEN f.status = 'completed' THEN 'completed'
-        WHEN f.status = 'failed' THEN 'failed'
-        WHEN f.status = 'claimed' AND f.lease_expires_at > %(now)s THEN 'running'
-        WHEN f.attempts >= %(max_attempts)s THEN 'failed'
-        ELSE 'queued'
-    END
-"""
-
-
 def _derive_job_status(job_row: dict, counts: dict) -> str:
     """What the customer is shown. Never read from render_jobs.status.
 
@@ -2291,6 +2239,8 @@ def _render_job_view(job_row: dict, counts: dict, frames: list | None = None) ->
         preset=job_row["preset"],
         frames_job_id=job_row["frames_job_id"],
         min_vram_mb=job_row["min_vram_mb"],
+        project_id=job_row["project_id"],
+        source_name=job_row["source_name"],
         frame_count=counts["total"] or (job_row["frame_end"] - job_row["frame_start"] + 1),
         frames_completed=counts["completed"],
         frames_failed=counts["failed"],
@@ -2321,9 +2271,14 @@ def _load_render_job(cur, job_id: str, user_id: str) -> dict:
         SELECT job_id, user_id, status, blender_version, engine,
                frame_start, frame_end, output_format, source_object_key,
                source_bytes, declared_source_bytes, spending_limit_usd, error_code,
-               created_at, uploaded_at, cancelled_at, preset, frames_job_id, min_vram_mb
-        FROM render_jobs
+               created_at, uploaded_at, cancelled_at, preset, frames_job_id, min_vram_mb,
+               project_id, request_hash,
+               (SELECT NULLIF(x.name, '') FROM project_files x WHERE x.file_id = source_file_id) AS source_name
+        FROM render_jobs j
         WHERE job_id = %s AND user_id = %s
+          -- A job goes away with its project, from the moment deletion starts.
+          AND NOT EXISTS (SELECT 1 FROM projects p
+              WHERE p.project_id = j.project_id AND p.delete_requested_at IS NOT NULL)
         """,
         (job_id, user_id),
     )
@@ -2431,11 +2386,11 @@ def create_video_from_frames(
                 """
                 INSERT INTO render_jobs (job_id, user_id, status, blender_version, engine, frame_start, frame_end,
                     output_format, source_object_key, source_bytes, spending_limit_usd, created_at, uploaded_at,
-                    preset, frames_job_id)
-                VALUES (%s, %s, 'queued', '', 'ffmpeg', 1, 1, 'mp4', %s, %s, %s, %s, %s, %s, %s)
+                    preset, frames_job_id, project_id)
+                VALUES (%s, %s, 'queued', '', 'ffmpeg', 1, 1, 'mp4', %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (video_id, user["user_id"], source["source_object_key"], size, req.spending_limit_usd, now, now,
-                 preset, job_id),
+                 preset, job_id, source["project_id"]),
             )
             cur.execute(
                 "INSERT INTO render_frames (frame_id, job_id, frame_number, created_at) VALUES (%s, %s, 1, %s)",
@@ -2455,6 +2410,110 @@ def _require_render_credit(cur: psycopg.Cursor, user_id: str, limit_usd) -> None
         raise HTTPException(status_code=422, detail="set a spending limit for this job")
     sessions.settle_finished(cur, user_id=user_id)
     ledger.require(cur, user_id, round(float(limit_usd) * 1_000_000), "that spending limit")
+
+
+@app.post("/v1/project-files/{file_id}/render", response_model=RenderJobView, status_code=202)
+def render_project_file(
+    file_id: projects.FileId, req: ProjectRenderRequest, authorization: str | None = Header(default=None)
+):
+    """Render a stored Blender project. There is nothing to upload, so it is queued at once."""
+    return _job_from_file(file_id, req, "blend", req, None, authorization)
+
+
+@app.post("/v1/project-files/{file_id}/convert", response_model=RenderJobView, status_code=202)
+def convert_project_file(
+    file_id: projects.FileId, req: ProjectMediaRequest, authorization: str | None = Header(default=None)
+):
+    """Convert a stored video. Queued at once."""
+    options = RenderOptions.model_construct(
+        blender_version="", engine="ffmpeg", frame_start=1, frame_end=1, output_format="mp4",
+        spending_limit_usd=req.spending_limit_usd,
+    )
+    return _job_from_file(file_id, req, "video", options, req.preset, authorization)
+
+
+def _job_from_file(
+    file_id: str, req: ProjectRenderRequest | ProjectMediaRequest, kind: str, options: RenderOptions,
+    preset: str | None, authorization: str | None,
+) -> RenderJobView:
+    user = _authenticate_session(authorization)
+    _require_render_enabled(user)
+    bucket = _render_storage()
+    user_id, now, job_id = user["user_id"], _now(), uuid4().hex
+    asked = hashlib.sha256(f"{file_id}:{req.model_dump_json()}".encode()).hexdigest()
+
+    def repeated(cur: psycopg.Cursor) -> RenderJobView | None:
+        cur.execute(
+            "SELECT job_id FROM render_jobs WHERE user_id = %s AND request_id = %s", (user_id, req.request_id)
+        )
+        found = cur.fetchone()
+        if not found:
+            return None
+        job = _load_render_job(cur, found["job_id"], user_id)
+        if job["request_hash"] != asked:
+            raise HTTPException(status_code=409, detail="that request_id was already used for a different job")
+        return _render_job_view(job, _frame_counts(cur, job["job_id"], now))
+
+    try:
+        with db.connect() as conn, conn.cursor() as cur:
+            if done := repeated(cur):
+                return done
+            file = projects.usable_file(cur, file_id, user_id, kind)
+        projects.check_stored(bucket, file)
+        with db.connect() as conn, conn.cursor() as cur:
+            projects.lock_customer(cur, user_id)
+            # Both answers may have changed while storage was asked.
+            if done := repeated(cur):
+                return done
+            file = projects.usable_file(cur, file_id, user_id, kind)
+            limit = _job_limit(cur, options, user_id, now)
+            _insert_job(
+                cur, job_id=job_id, user_id=user_id, req=options, key=file["object_key"], source_bytes=file["bytes"],
+                limit=limit, now=now, preset=preset, project_id=file["project_id"], file_id=file_id,
+                request_id=req.request_id, request_hash=asked,
+            )
+            _queue_frames(cur, _load_render_job(cur, job_id, user_id), file["bytes"], now)
+            return _render_job_view(_load_render_job(cur, job_id, user_id), _frame_counts(cur, job_id, now))
+    except psycopg.errors.UniqueViolation as exc:
+        raise HTTPException(
+            status_code=409, detail="that quote was already used; look for the job in your list"
+        ) from exc
+    except (db.NotConfigured, psycopg.Error, OSError) as exc:
+        raise _unavailable(exc) from exc
+
+
+def _job_limit(cur: psycopg.Cursor, req: RenderOptions, user_id: str, now: datetime) -> float | None:
+    """The most this job may cost, after its quote and the customer's credit."""
+    limit = req.spending_limit_usd
+    if req.quote_id:
+        quote = quotes.take(cur, req.quote_id, user_id, req.frame_end - req.frame_start + 1, now)
+        most = quote["max_micros"] / 1_000_000
+        limit = most if limit is None else min(limit, most)
+    _require_render_credit(cur, user_id, limit)
+    return limit
+
+
+def _insert_job(
+    cur: psycopg.Cursor, *, job_id: str, user_id: str, req: RenderOptions, key: str, source_bytes: int,
+    limit: float | None, now: datetime, preset: str | None, project_id: str | None = None,
+    file_id: str | None = None, request_id: str | None = None, request_hash: str | None = None,
+) -> None:
+    cur.execute(
+        """
+        INSERT INTO render_jobs (
+            job_id, user_id, status, blender_version, engine, frame_start, frame_end, output_format,
+            source_object_key, declared_source_bytes, spending_limit_usd, created_at, preset, quote_id,
+            min_vram_mb, project_id, source_file_id, request_id, request_hash
+        ) VALUES (
+            %s, %s, 'awaiting_upload', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+        )
+        """,
+        (
+            job_id, user_id, req.blender_version, req.engine, req.frame_start, req.frame_end, req.output_format,
+            key, source_bytes, limit, now, preset, req.quote_id,
+            req.min_vram_mb, project_id, file_id, request_id, request_hash,
+        ),
+    )
 
 
 def _create_job(
@@ -2479,41 +2538,10 @@ def _create_job(
     try:
         with db.connect() as conn:
             with conn.cursor() as cur:
-                limit = req.spending_limit_usd
-                if req.quote_id:
-                    quote = quotes.take(
-                        cur, req.quote_id, user["user_id"], req.frame_end - req.frame_start + 1, now
-                    )
-                    most = quote["max_micros"] / 1_000_000
-                    limit = most if limit is None else min(limit, most)
-                _require_render_credit(cur, user["user_id"], limit)
-                cur.execute(
-                    """
-                    INSERT INTO render_jobs (
-                        job_id, user_id, status, blender_version, engine,
-                        frame_start, frame_end, output_format,
-                        source_object_key, declared_source_bytes,
-                        spending_limit_usd, created_at, preset, quote_id, min_vram_mb
-                    ) VALUES (
-                        %s, %s, 'awaiting_upload', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-                    )
-                    """,
-                    (
-                        job_id,
-                        user["user_id"],
-                        req.blender_version,
-                        req.engine,
-                        req.frame_start,
-                        req.frame_end,
-                        req.output_format,
-                        key,
-                        req.source_bytes,
-                        limit,
-                        now,
-                        preset,
-                        req.quote_id,
-                        req.min_vram_mb,
-                    ),
+                limit = _job_limit(cur, req, user["user_id"], now)
+                _insert_job(
+                    cur, job_id=job_id, user_id=user["user_id"], req=req, key=key,
+                    source_bytes=req.source_bytes, limit=limit, now=now, preset=preset,
                 )
             conn.commit()
     except psycopg.errors.UniqueViolation as exc:
@@ -2605,6 +2633,68 @@ def reissue_render_upload_url(
     )
 
 
+def _queue_frames(cur: psycopg.Cursor, job: dict, size: int, now: datetime) -> None:
+    """Turn a job whose file is in storage into work: one row per frame."""
+    # THE PRODUCT OF TWO LIMITS IS A THIRD LIMIT, and it was
+    # the one nobody wrote down. A provider re-downloads the
+    # whole .blend for every frame it renders, so this job's
+    # real cost in bandwidth is the source size multiplied by
+    # the frame count. MAX_SOURCE_BYTES (2 GiB) and
+    # MAX_FRAMES_PER_JOB (2,000) are each defensible alone and
+    # multiply out to roughly four terabytes of provider
+    # bandwidth from one submission -- before a single retry.
+    #
+    # Checked here because this is the first moment both
+    # numbers are known and true: the frame range came in at
+    # submission, and the real size only exists after the HEAD.
+    frame_count = job["frame_end"] - job["frame_start"] + 1
+    transfer = size * frame_count
+    if transfer > MAX_JOB_TRANSFER_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"this job would move {transfer} bytes of source "
+                f"data ({size} bytes x {frame_count} frames), over "
+                f"the {MAX_JOB_TRANSFER_BYTES}-byte limit for one "
+                "job. Render fewer frames per job, or reduce the "
+                "scene file. The job was not queued."
+            ),
+        )
+
+    # Checked again now, when the credit becomes promised to
+    # this job. The lock stops two uploads confirmed together
+    # from both being promised the same credit.
+    cur.execute("SELECT 1 FROM users WHERE user_id = %s FOR UPDATE", (job["user_id"],))
+    _require_render_credit(cur, job["user_id"], job["spending_limit_usd"])
+
+    # Fan out. One row per frame, inclusive of both ends --
+    # Blender's -f is inclusive and a customer asking for 1 to
+    # 24 means 24 frames, not 23.
+    frames = [
+        (uuid4().hex, job["job_id"], number, now)
+        for number in range(job["frame_start"], job["frame_end"] + 1)
+    ]
+    cur.executemany(
+        """
+        INSERT INTO render_frames (frame_id, job_id, frame_number, created_at)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (job_id, frame_number) DO NOTHING
+        """,
+        frames,
+    )
+    cur.execute(
+        """
+        UPDATE render_jobs
+        SET status = 'queued', source_bytes = %s, uploaded_at = %s
+        WHERE job_id = %s AND status = 'awaiting_upload'
+        """,
+        (size, now, job["job_id"]),
+    )
+    job["status"] = "queued"
+    job["source_bytes"] = size
+    job["uploaded_at"] = now
+
+
 @app.post("/v1/render/jobs/{job_id}/uploaded", response_model=RenderJobView)
 def confirm_render_upload(
     job_id: str,
@@ -2684,64 +2774,7 @@ def confirm_render_upload(
                             ),
                         )
 
-                    # THE PRODUCT OF TWO LIMITS IS A THIRD LIMIT, and it was
-                    # the one nobody wrote down. A provider re-downloads the
-                    # whole .blend for every frame it renders, so this job's
-                    # real cost in bandwidth is the source size multiplied by
-                    # the frame count. MAX_SOURCE_BYTES (2 GiB) and
-                    # MAX_FRAMES_PER_JOB (2,000) are each defensible alone and
-                    # multiply out to roughly four terabytes of provider
-                    # bandwidth from one submission -- before a single retry.
-                    #
-                    # Checked here because this is the first moment both
-                    # numbers are known and true: the frame range came in at
-                    # submission, and the real size only exists after the HEAD.
-                    frame_count = job["frame_end"] - job["frame_start"] + 1
-                    transfer = size * frame_count
-                    if transfer > MAX_JOB_TRANSFER_BYTES:
-                        raise HTTPException(
-                            status_code=413,
-                            detail=(
-                                f"this job would move {transfer} bytes of source "
-                                f"data ({size} bytes x {frame_count} frames), over "
-                                f"the {MAX_JOB_TRANSFER_BYTES}-byte limit for one "
-                                "job. Render fewer frames per job, or reduce the "
-                                "scene file. The job was not queued."
-                            ),
-                        )
-
-                    # Checked again now, when the credit becomes promised to
-                    # this job. The lock stops two uploads confirmed together
-                    # from both being promised the same credit.
-                    cur.execute("SELECT 1 FROM users WHERE user_id = %s FOR UPDATE", (user["user_id"],))
-                    _require_render_credit(cur, user["user_id"], job["spending_limit_usd"])
-
-                    # Fan out. One row per frame, inclusive of both ends --
-                    # Blender's -f is inclusive and a customer asking for 1 to
-                    # 24 means 24 frames, not 23.
-                    frames = [
-                        (uuid4().hex, job_id, number, now)
-                        for number in range(job["frame_start"], job["frame_end"] + 1)
-                    ]
-                    cur.executemany(
-                        """
-                        INSERT INTO render_frames (frame_id, job_id, frame_number, created_at)
-                        VALUES (%s, %s, %s, %s)
-                        ON CONFLICT (job_id, frame_number) DO NOTHING
-                        """,
-                        frames,
-                    )
-                    cur.execute(
-                        """
-                        UPDATE render_jobs
-                        SET status = 'queued', source_bytes = %s, uploaded_at = %s
-                        WHERE job_id = %s AND status = 'awaiting_upload'
-                        """,
-                        (size, now, job_id),
-                    )
-                    job["status"] = "queued"
-                    job["source_bytes"] = size
-                    job["uploaded_at"] = now
+                    _queue_frames(cur, job, size, now)
 
                 counts = _frame_counts(cur, job_id, now)
             conn.commit()
@@ -2754,8 +2787,8 @@ def confirm_render_upload(
 
 
 @app.get("/v1/render/jobs", response_model=RenderJobList)
-def list_render_jobs(authorization: str | None = Header(default=None)):
-    """This customer's jobs, newest first. No frame detail.
+def list_render_jobs(project_id: str | None = None, authorization: str | None = Header(default=None)):
+    """This customer's jobs, newest first, or only one project's. No frame detail.
 
     Returning every frame of every job here would be a megabyte of JSON to draw
     a progress bar; the counts are computed in the database instead.
@@ -2771,7 +2804,9 @@ def list_render_jobs(authorization: str | None = Header(default=None)):
                     SELECT j.job_id, j.status, j.blender_version, j.engine,
                            j.frame_start, j.frame_end, j.output_format,
                            j.source_bytes, j.spending_limit_usd, j.error_code,
-                           j.created_at, j.uploaded_at, j.preset, j.frames_job_id, j.min_vram_mb,
+                           j.created_at, j.uploaded_at, j.preset, j.frames_job_id, j.min_vram_mb, j.project_id,
+                           (SELECT NULLIF(x.name, '') FROM project_files x
+                             WHERE x.file_id = j.source_file_id) AS source_name,
                            COUNT(f.frame_id) AS total,
                            COUNT(f.frame_id) FILTER (WHERE {_FRAME_STATUS_SQL} = 'completed') AS completed,
                            COUNT(f.frame_id) FILTER (WHERE {_FRAME_STATUS_SQL} = 'failed') AS failed,
@@ -2779,12 +2814,16 @@ def list_render_jobs(authorization: str | None = Header(default=None)):
                     FROM render_jobs j
                     LEFT JOIN render_frames f ON f.job_id = j.job_id
                     WHERE j.user_id = %(user_id)s
+                      AND (%(project)s::text IS NULL OR j.project_id = %(project)s)
+                      AND NOT EXISTS (SELECT 1 FROM projects p
+                          WHERE p.project_id = j.project_id AND p.delete_requested_at IS NOT NULL)
                     GROUP BY j.job_id
                     ORDER BY j.created_at DESC
                     LIMIT 200
                     """,
                     {
                         "user_id": user["user_id"],
+                        "project": project_id,
                         "now": now,
                         "max_attempts": max_frame_attempts(),
                     },
