@@ -47,14 +47,31 @@ class CreditRequest(Strict):
 
 
 class RefundRequest(Strict):
-    work_kind: Literal["inference", "render", "session"]
+    work_kind: Literal["inference", "render", "session", "deployment"]
     work_id: str = Field(min_length=4, max_length=80)
     note: str = Field(min_length=1, max_length=200)
 
 
 class AccessRequest(Strict):
+    """What one customer may use. Leaving a field out keeps it as it is."""
+
     email: str = Field(min_length=3, max_length=320)
-    sessions_enabled: bool
+    sessions_enabled: bool | None = None
+    deployments_enabled: bool | None = None
+
+
+class ModelRequest(Strict):
+    """A reviewed model. The digest is the one `ollama list` shows, in full."""
+
+    model: str = Field(pattern=r"^[a-z0-9][a-z0-9._/-]{0,90}:[A-Za-z0-9._-]{1,60}$")
+    digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    kind: Literal["chat", "embedding"]
+    size_bytes: int = Field(gt=0, le=2 * 1024**4)
+    # 0 lets machines without a graphics card run it.
+    min_vram_mb: int = Field(ge=0, le=1_000_000)
+    licence: str = Field(min_length=2, max_length=120)
+    evidence: str = Field(min_length=8, max_length=500)
+    available: bool
 
 
 class TitleRequest(Strict):
@@ -106,7 +123,7 @@ def customer_statement(authorization: sessions.Auth = None):
     user_id = deps.authenticate_session(authorization)["user_id"]
     try:
         with db.connect() as conn, conn.cursor() as cur:
-            sessions.settle_finished(cur, user_id=user_id)
+            ledger.settle_finished(cur, user_id=user_id)
             return _statement(cur, "user_id", user_id, ledger.balance(cur, user_id))
     except STORAGE_ERRORS as exc:
         raise deps.unavailable(exc) from exc
@@ -117,7 +134,7 @@ def provider_statement(authorization: sessions.Auth = None):
     account = deps.authenticate_provider_session(authorization)["provider_account_id"]
     try:
         with db.connect() as conn, conn.cursor() as cur:
-            sessions.settle_finished(cur, provider_account_id=account)
+            ledger.settle_finished(cur, provider_account_id=account)
             return _statement(cur, "provider_account_id", account, ledger.earnings(cur, account))
     except STORAGE_ERRORS as exc:
         raise deps.unavailable(exc) from exc
@@ -164,14 +181,45 @@ def set_customer_access(req: AccessRequest, authorization: sessions.Auth = None)
     try:
         with db.connect() as conn, conn.cursor() as cur:
             cur.execute(
-                "UPDATE users SET sessions_enabled = %s WHERE email = %s RETURNING user_id",
-                (req.sessions_enabled, auth.normalise_email(req.email)),
+                """
+                UPDATE users SET sessions_enabled = COALESCE(%s, sessions_enabled),
+                    deployments_enabled = COALESCE(%s, deployments_enabled)
+                WHERE email = %s RETURNING sessions_enabled, deployments_enabled
+                """,
+                (req.sessions_enabled, req.deployments_enabled, auth.normalise_email(req.email)),
             )
-            if not cur.fetchone():
+            row = cur.fetchone()
+            if not row:
                 raise HTTPException(status_code=404, detail="no customer has that email")
+            return row
     except STORAGE_ERRORS as exc:
         raise deps.unavailable(exc) from exc
-    return {"sessions_enabled": req.sessions_enabled}
+
+
+@router.put("/v1/operator/models")
+def set_model(req: ModelRequest, authorization: sessions.Auth = None) -> dict:
+    """Add a reviewed model, change it, or take it out of the catalogue.
+
+    Deployments that already exist keep the digest they were made with.
+    """
+    operator = _operator(authorization)
+    try:
+        with db.connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO model_catalog (model, digest, kind, size_bytes, min_vram_mb, licence, evidence, reviewer, available, updated_at)
+                VALUES (%(model)s, %(digest)s, %(kind)s, %(size_bytes)s, %(min_vram_mb)s, %(licence)s, %(evidence)s,
+                    %(reviewer)s, %(available)s, %(now)s)
+                ON CONFLICT (model) DO UPDATE SET digest = EXCLUDED.digest, kind = EXCLUDED.kind,
+                    size_bytes = EXCLUDED.size_bytes, min_vram_mb = EXCLUDED.min_vram_mb, licence = EXCLUDED.licence,
+                    evidence = EXCLUDED.evidence, reviewer = EXCLUDED.reviewer, available = EXCLUDED.available,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                {**req.model_dump(), "reviewer": operator["user_id"], "now": deps.utcnow()},
+            )
+    except STORAGE_ERRORS as exc:
+        raise deps.unavailable(exc) from exc
+    return {"model": req.model, "available": req.available}
 
 
 @router.post("/v1/operator/session-titles", status_code=201)

@@ -52,7 +52,7 @@ from agent import identity
 from agent.core import meter
 from agent.core.lease import Lease, LeaseKeeper, release
 from agent.enrolment import Enrolment
-from agent.runtime import blender, media
+from agent.runtime import blender, hosted_model, media
 from agent.runtime.ollama import OllamaSupervisor
 from agent.sessions import host as session_host
 from agent.state import ProviderState, Status
@@ -120,7 +120,15 @@ class Worker:
         # A session left over from a crash blocks every other claim until it is
         # answered for, so it is asked about once even if streaming is off now.
         self._leftovers_checked = False
-        self._held: Lease | None = None
+        # A rented machine holds its deployment and one request at a time.
+        self._held: list[Lease] = []
+        # Set while a model is rented. An Ollama the owner configured to unload
+        # at once would otherwise load it again for every request.
+        self.keep_alive: str | None = None
+        self._models_cleaned = False
+        if os.getenv("MODEL_SPACE_GB") and not hosted_model.space_mb():
+            print("[model] MODEL_SPACE_GB is set, but no space can be offered: it is not a number above 0, "
+                  "or less than 10 GB of the disk would stay free")
 
     def _post(self, path: str, timeout: float, body: dict | None) -> httpx.Response:
         """One authenticated POST, for the lease thread and for shutdown."""
@@ -135,24 +143,27 @@ class Worker:
     @contextmanager
     def holding(
         self, kind: str, work_id: str, offer: dict, asked_at: float,
-        on_renewed: Callable[[dict], None] | None = None,
+        on_renewed: Callable[[dict], None] | None = None, report: Callable[[], dict] | None = None,
+        interval_s: float | None = None,
     ) -> Iterator[threading.Event]:
         """Keep a claim alive for the block. Yields the event set if it is lost."""
         seconds = offer.get("expires_in_s")
         if not seconds:  # An older orchestrator, with one long fixed lease.
             yield threading.Event()
             return
-        self._held = Lease.starting(kind, work_id, float(seconds), asked_at)
+        lease = Lease.starting(kind, work_id, float(seconds), asked_at)
+        self._held.append(lease)
         try:
-            with LeaseKeeper(self._post, self._held, on_renewed=on_renewed) as keeper:
+            with LeaseKeeper(
+                self._post, lease, on_renewed=on_renewed, report=report, interval_s=interval_s
+            ) as keeper:
                 yield keeper.lost
         finally:
-            self._held = None
+            self._held.remove(lease)
 
     def hand_back(self) -> None:
         """Give up unfinished work now. Called while the app is closing."""
-        held = self._held
-        if held:
+        for held in reversed(self._held):
             release(self._post, held)
 
     def _claim(self, client: httpx.Client, path: str, item_key: str, **params: str) -> dict | None:
@@ -199,6 +210,14 @@ class Worker:
             return None
         return body.get("session")
 
+    def claim_deployment(self, client: httpx.Client) -> dict | None:
+        """Ask for a model to run for one customer, if the owner offered space."""
+        if not self._models_cleaned:
+            self._models_cleaned = hosted_model.clean_leftovers(self.supervisor.host)
+        if not hosted_model.space_mb():
+            return None
+        return self._claim(client, "/providers/deployments/claim", "deployment")
+
     def claim(self, client: httpx.Client) -> dict | None:
         """Ask for an inference job. `None` means no work, which is normal.
 
@@ -214,7 +233,12 @@ class Worker:
             # failing: the latter burns a lease and makes the customer wait for
             # it to lapse before a real render node gets the frame.
             return None
-        return self._claim(client, "/providers/render/claim", "frame", media=str(self.converts_media).lower())
+        # Tried here and not at start-up: the first time can take many seconds.
+        upscales = self.converts_media and media.upscales(media.tools()[0])
+        return self._claim(
+            client, "/providers/render/claim", "frame",
+            media=str(self.converts_media).lower(), upscale=str(upscales).lower(),
+        )
 
     def run(self, job: dict, runtime: httpx.Client | None = None) -> dict:
         """Execute one job against the local runtime and shape the result.
@@ -248,6 +272,8 @@ class Worker:
             # truncate=False: a text too long for the model has to fail. The
             # default cuts it and returns a vector for half the text.
             body = {"model": body["model"], "input": payload.get("input") or [], "truncate": False}
+        if self.keep_alive:
+            body["keep_alive"] = self.keep_alive
 
         owns_client = runtime is None
         active = runtime or httpx.Client()
@@ -448,6 +474,11 @@ def _run_loop(
                     _host_session(worker, state, session, asked_at, stop)
                     continue
                 asked_at = time.monotonic()
+                deployment = worker.claim_deployment(client)
+                if deployment:
+                    _host_model(worker, client, state, deployment, asked_at, accepting, stop)
+                    continue
+                asked_at = time.monotonic()
                 job = worker.claim(client)
                 if not job:
                     asked_at = time.monotonic()
@@ -506,6 +537,80 @@ def _host_session(
         print(f"[worker] {session['session_id']} is over: {reason}")
     finally:
         state.set(*previous)
+
+
+def _host_model(
+    worker: Worker, client: httpx.Client, state: ProviderState, offer: dict, asked_at: float,
+    accepting: threading.Event, stop: threading.Event,
+) -> None:
+    """Run one model for one customer until they stop, or this machine must."""
+    previous = (state.status, state.detail)
+    host_id, model = offer["host_id"], offer["model"]
+    told_to_end = threading.Event()
+    report = {"phase": "downloading", "percent": 0}
+
+    def renewed(reply: dict) -> None:
+        if reply.get("end"):
+            told_to_end.set()
+
+    state.set(Status.BUSY, f"preparing {model} for a customer")
+    print(f"[worker] {host_id}: preparing {model}")
+    with worker.holding("deployment", host_id, offer, asked_at, on_renewed=renewed, report=lambda: dict(report), interval_s=10) as lost:
+        def why_stop() -> str | None:
+            if lost.is_set():
+                return "lost"
+            if told_to_end.is_set():
+                return "stopped"
+            return "provider_stopped" if stop.is_set() or not accepting.is_set() else None
+
+        hosted = hosted_model.HostedModel(worker.supervisor.host, offer)
+        worker.keep_alive = hosted_model.KEEP_ALIVE
+        try:
+            hosted.prepare(report, why_stop)
+            state.set(Status.BUSY, f"running {model} for a customer")
+            reason = _answer_until(worker, client, state, hosted, why_stop, stop)
+        except hosted_model.Stopped as exc:
+            reason = str(exc)
+        except hosted_model.HostingError as exc:
+            print(f"[worker] {host_id}: {exc}")
+            reason = exc.reason
+        except (httpx.HTTPError, ValueError, OSError, KeyError) as exc:
+            print(f"[worker] {host_id}: {type(exc).__name__}: {exc}")
+            reason = "runtime_error"
+        worker.keep_alive = None
+        print(f"[worker] {host_id} is over: {reason}")
+        # Before cleaning up, which can take a while and is not the customer's time.
+        if reason != "lost":
+            try:
+                worker._post(f"/providers/deployments/{host_id}/ended", RESULT_TIMEOUT_S, {"reason": reason}).raise_for_status()
+            except (httpx.HTTPError, OSError) as exc:
+                # The lease lapses by itself. The customer is not charged past
+                # this machine's last report.
+                print(f"[worker] {host_id}: could not say goodbye: {type(exc).__name__}")
+    hosted.close()
+    state.set(*previous)
+
+
+def _answer_until(
+    worker: Worker, client: httpx.Client, state: ProviderState, hosted: hosted_model.HostedModel,
+    why_stop: Callable[[], str | None], stop: threading.Event,
+) -> str:
+    """Answer this customer's requests. Returns why it stopped."""
+    while not (reason := why_stop()):
+        asked_at = time.monotonic()
+        try:
+            job = worker.claim(client)
+        except (httpx.HTTPError, ValueError, OSError) as exc:
+            # Losing the network is the lease's business, not a reason to
+            # unload the model.
+            print(f"[worker] cannot ask for requests: {type(exc).__name__}")
+            job = None
+        if job:
+            _serve_inference(worker, client, state, job, asked_at)
+        else:
+            hosted.keep_loaded()
+            stop.wait(worker.poll_interval)
+    return reason
 
 
 def _serve_inference(

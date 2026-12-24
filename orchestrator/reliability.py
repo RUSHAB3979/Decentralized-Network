@@ -22,7 +22,10 @@ FAILURES = 3
 REST = timedelta(minutes=10)
 
 # Ways a live session ends that point at the machine rather than the player.
-HOST_FAULTS = ("could_not_start", "no_window", "stream_failed", "host_error", "host_lost", "not_installed")
+HOST_FAULTS = (
+    "could_not_start", "no_window", "stream_failed", "host_error", "host_lost", "not_installed",
+    "download_failed", "runtime_error", "too_slow",  # model deployments
+)
 
 
 def resting_until(cur: psycopg.Cursor, node_id: str, now: datetime) -> datetime | None:
@@ -36,6 +39,10 @@ def resting_until(cur: psycopg.Cursor, node_id: str, now: datetime) -> datetime 
          ORDER BY completed_at DESC LIMIT %(n)s)
         UNION ALL
         (SELECT ended_at, end_reason = ANY(%(faults)s) FROM live_sessions
+         WHERE node_id = %(node)s AND ended_at IS NOT NULL
+         ORDER BY ended_at DESC LIMIT %(n)s)
+        UNION ALL
+        (SELECT ended_at, end_reason = ANY(%(faults)s) FROM deployment_hosts
          WHERE node_id = %(node)s AND ended_at IS NOT NULL
          ORDER BY ended_at DESC LIMIT %(n)s)
         ORDER BY at DESC LIMIT %(n)s

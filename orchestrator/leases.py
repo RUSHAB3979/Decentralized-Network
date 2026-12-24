@@ -16,14 +16,14 @@ from typing import Annotated, Literal
 import psycopg
 from fastapi import APIRouter, Body, Header, HTTPException, Path
 
-from orchestrator import db, deps, sessions, storage
+from orchestrator import db, deployments, deps, sessions, storage
 
 router = APIRouter()
 
 RENEWABLE = timedelta(seconds=90)
 HOLD_LIMIT = {"inference": timedelta(minutes=15), "render": timedelta(hours=6)}
 
-Kind = Literal["inference", "render", "session"]
+Kind = Literal["inference", "render", "session", "deployment"]
 WorkId = Annotated[str, Path(min_length=4, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")]
 
 _RENEW = {
@@ -58,10 +58,16 @@ _RELEASE = {
 @router.post("/providers/leases/{kind}/{work_id}/renew")
 def renew(
     kind: Kind, work_id: WorkId, node_id: sessions.NodeId, authorization: sessions.Auth = None,
-    body: Annotated[sessions.PingRequest | None, Body()] = None,
+    body: Annotated[sessions.PingRequest | deployments.HostReport | None, Body()] = None,
 ) -> dict:
     try:
         with db.connect() as conn, conn.cursor() as cur:
+            if kind == "deployment":
+                if not isinstance(body, deployments.HostReport):
+                    raise HTTPException(status_code=422, detail="say which phase the deployment is in")
+                return deployments.renew(cur, work_id, node_id, authorization, body)
+            if isinstance(body, deployments.HostReport):
+                raise HTTPException(status_code=422, detail="only a deployment has a phase")
             if kind == "session":
                 return sessions.renew(
                     cur, work_id, node_id, authorization, body or sessions.PingRequest(connected=False)
@@ -90,12 +96,15 @@ def renew(
 
 @router.post("/providers/leases/{kind}/{work_id}/release", status_code=204)
 def release(
-    kind: Literal["inference", "render"], work_id: WorkId, node_id: sessions.NodeId,
+    kind: Literal["inference", "render", "deployment"], work_id: WorkId, node_id: sessions.NodeId,
     authorization: Annotated[str | None, Header()] = None,
 ) -> None:
     """Hand unfinished work back. Succeeds when there is nothing to release."""
     try:
         with db.connect() as conn, conn.cursor() as cur:
+            if kind == "deployment":
+                deployments.end(cur, work_id, node_id, authorization, "provider_stopped")
+                return
             deps.authenticate_node(cur, node_id, deps.bearer_digest(authorization))
             cur.execute(_RELEASE[kind], {"id": work_id, "node": node_id})
     except (db.NotConfigured, psycopg.Error, OSError) as exc:

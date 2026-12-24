@@ -844,3 +844,79 @@ ALTER TABLE render_jobs ADD COLUMN IF NOT EXISTS request_hash TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS render_jobs_request_idx ON render_jobs (user_id, request_id) WHERE request_id IS NOT NULL;
 
 ALTER TABLE render_frames ADD COLUMN IF NOT EXISTS output_deleted_at TIMESTAMPTZ;
+
+-- ---------------------------------------------------------------------------
+-- MODEL DEPLOYMENTS. A customer rents one machine that runs one approved model
+-- for them alone. See orchestrator/deployments.py.
+--
+-- The digest is what was reviewed. The name alone is not: whoever publishes a
+-- model can put different weights behind the same name tomorrow.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS model_catalog (
+    model        TEXT PRIMARY KEY CHECK (model ~ '^[a-z0-9][a-z0-9._/-]{0,90}:[A-Za-z0-9._-]{1,60}$'),
+    digest       TEXT        NOT NULL CHECK (digest ~ '^[0-9a-f]{64}$'),
+    kind         TEXT        NOT NULL CHECK (kind IN ('chat', 'embedding')),
+    size_bytes   BIGINT      NOT NULL CHECK (size_bytes > 0),
+    min_vram_mb  INTEGER     NOT NULL CHECK (min_vram_mb >= 0),
+    licence      TEXT        NOT NULL,
+    -- A link or a file reference a later reader can check.
+    evidence     TEXT        NOT NULL,
+    reviewer     TEXT        NOT NULL,
+    available    BOOLEAN     NOT NULL,
+    updated_at   TIMESTAMPTZ NOT NULL
+);
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS deployments_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+-- Disk space the machine's owner offers for models. 0 means none, and an agent
+-- that does not report it has not offered any.
+ALTER TABLE provider_nodes ADD COLUMN IF NOT EXISTS model_space_mb BIGINT NOT NULL DEFAULT 0;
+
+-- No status column. deployments.py derives the state from these timestamps, so
+-- a machine that loses power takes effect without anything having to run.
+CREATE TABLE IF NOT EXISTS deployments (
+    deployment_id         TEXT PRIMARY KEY,
+    user_id               TEXT        NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    model                 TEXT        NOT NULL REFERENCES model_catalog(model),
+    -- Copied, so a later change to the catalogue cannot reach this one.
+    digest                TEXT        NOT NULL,
+    kind                  TEXT        NOT NULL,
+    size_bytes            BIGINT      NOT NULL,
+    min_vram_mb           INTEGER     NOT NULL,
+    max_minutes           INTEGER     NOT NULL CHECK (max_minutes BETWEEN 1 AND 1440),
+    price_micros_per_hour BIGINT      NOT NULL CHECK (price_micros_per_hour >= 0),
+    created_at            TIMESTAMPTZ NOT NULL,
+    end_requested_at      TIMESTAMPTZ,
+    end_reason            TEXT
+);
+CREATE INDEX IF NOT EXISTS deployments_user_idx ON deployments (user_id, created_at DESC);
+
+-- One row per machine that worked on a deployment. A second row means the first
+-- machine failed or left and another took over.
+CREATE TABLE IF NOT EXISTS deployment_hosts (
+    host_id             TEXT PRIMARY KEY,
+    deployment_id       TEXT        NOT NULL REFERENCES deployments(deployment_id) ON DELETE CASCADE,
+    node_id             TEXT        NOT NULL,
+    provider_account_id TEXT REFERENCES provider_accounts(provider_account_id) ON DELETE SET NULL,
+    claimed_at          TIMESTAMPTZ NOT NULL,
+    lease_expires_at    TIMESTAMPTZ NOT NULL,
+    phase               TEXT        NOT NULL DEFAULT 'downloading' CHECK (phase IN ('downloading', 'loading', 'ready')),
+    percent             SMALLINT    NOT NULL DEFAULT 0 CHECK (percent BETWEEN 0 AND 100),
+    ready_at            TIMESTAMPTZ,
+    -- The last moment it said it was still ready. Billing never runs past it.
+    served_until        TIMESTAMPTZ,
+    ended_at            TIMESTAMPTZ,
+    end_reason          TEXT
+);
+CREATE INDEX IF NOT EXISTS deployment_hosts_deployment_idx ON deployment_hosts (deployment_id, claimed_at);
+CREATE INDEX IF NOT EXISTS deployment_hosts_provider_idx ON deployment_hosts (provider_account_id, claimed_at DESC);
+-- One machine per deployment and one deployment per machine, whatever the code does.
+CREATE UNIQUE INDEX IF NOT EXISTS deployment_hosts_open_idx ON deployment_hosts (deployment_id) WHERE ended_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS deployment_hosts_node_idx ON deployment_hosts (node_id) WHERE ended_at IS NULL;
+
+-- Set on a request that belongs to a deployment. Only its machine may take it,
+-- and it is not charged by the token, because the time is already paid for.
+ALTER TABLE inference_jobs ADD COLUMN IF NOT EXISTS deployment_id TEXT;
+
+INSERT INTO prices (work_kind, unit, amount_micros, per_units)
+SELECT 'deployment', 'second', 460000, 3600
+WHERE NOT EXISTS (SELECT 1 FROM prices WHERE work_kind = 'deployment');

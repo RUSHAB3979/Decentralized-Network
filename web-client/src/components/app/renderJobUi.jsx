@@ -29,11 +29,13 @@ export const VIDEO_PRESETS = {
   'mp4-1080p': 'MP4, up to 1080p',
   'mp4-720p': 'MP4, up to 720p, smaller file',
   'hevc-1080p': 'HEVC, up to 1080p, smallest file',
+  'upscale-2x': 'AI upscale to double size, up to 4K',
 };
 
 export const gpuText = (minVramMb) => (minVramMb ? `${Math.round(minVramMb / 1000)} GB or more` : 'Any machine');
 
 const FRAME_ERRORS = {
+  AlreadyLarge: 'This video is already larger than 1080p, so it cannot be doubled.',
   OutOfGpuMemory: 'Not enough graphics memory. Submit the job again with a larger GPU size.',
 };
 export const frameErrorText = (code) => FRAME_ERRORS[code] ?? code;
@@ -42,7 +44,7 @@ export const isVideo = (job) => job?.engine === 'ffmpeg';
 
 export function workloadText(job) {
   if (job.frames_job_id) return `Frames to video, ${job.preset.replace('join-', '')} fps`;
-  return isVideo(job) ? `Video to ${VIDEO_PRESETS[job.preset] ?? job.preset}` : `Blender ${job.blender_version} · ${job.engine}`;
+  return isVideo(job) ? `Video: ${VIDEO_PRESETS[job.preset] ?? job.preset}` : `Blender ${job.blender_version} · ${job.engine}`;
 }
 
 export function outputText(job) {

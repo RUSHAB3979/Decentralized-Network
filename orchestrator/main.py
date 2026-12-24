@@ -25,11 +25,13 @@ from fastapi.responses import JSONResponse
 from orchestrator import auth
 from orchestrator import billing
 from orchestrator import db
+from orchestrator import deployments
 from orchestrator import inference
 from orchestrator import leases
 from orchestrator import ledger
 from orchestrator import limits
 from orchestrator import matching
+from orchestrator import occupancy
 from orchestrator import projects
 from orchestrator import quotes
 from orchestrator import reliability
@@ -188,7 +190,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="orchestrator", version=VERSION, lifespan=lifespan)
-for _feature in (sessions, leases, billing, quotes, matching, projects):
+for _feature in (sessions, leases, billing, quotes, matching, projects, deployments):
     app.include_router(_feature.router)
 
 # The browser UI runs on a separate development origin. Keep the default list
@@ -399,6 +401,7 @@ def heartbeat(
                         render_device       = %s,
                         session_profiles    = %s,
                         session_encoder     = %s,
+                        model_space_mb      = %s,
                         last_heartbeat_at   = %s
                     WHERE node_id = %s
                     """,
@@ -416,6 +419,7 @@ def heartbeat(
                         m.render_device,
                         m.session_profiles,
                         m.session_encoder,
+                        m.model_space_mb,
                         received,
                         req.node_id,
                     ),
@@ -749,15 +753,23 @@ def revoke_api_key(
 
 @app.get("/v1/models", response_model=ModelList)
 def list_inference_models(authorization: str | None = Header(default=None)):
-    _authenticate_api_key(authorization)
-    provider = _select_provider_for_model()
-    created = int(provider["registered_at"].timestamp())
-    return ModelList(
-        data=[
-            ModelView(id=model, created=created)
-            for model in (provider["local_models"] or [])
-        ]
-    )
+    api_key = _authenticate_api_key(authorization)
+    try:
+        with db.connect() as conn, conn.cursor() as cur:
+            own = {
+                row["model"]: int(row["created_at"].timestamp())
+                for row in deployments.ready_models(cur, api_key["user_id"])
+            }
+    except (db.NotConfigured, psycopg.Error, OSError) as exc:
+        raise _unavailable(exc) from exc
+    try:
+        provider = _select_provider_for_model()
+        shared = dict.fromkeys(provider["local_models"] or [], int(provider["registered_at"].timestamp()))
+    except HTTPException:
+        if not own:
+            raise
+        shared = {}
+    return ModelList(data=[ModelView(id=model, created=created) for model, created in {**shared, **own}.items()])
 
 
 def _finish_inference_request(
@@ -981,15 +993,20 @@ def _most_input_tokens(payload: dict) -> int:
 def _run_inference(api_key: dict, prefix: str, payload: dict) -> tuple[str, dict]:
     """Queue one request, wait for its result, and return both ids and result."""
     model = payload["model"]
-    provider = _select_provider_for_model(model)
+    try:
+        with db.connect() as conn, conn.cursor() as cur:
+            own = deployments.for_request(cur, api_key["user_id"], model)
+    except (db.NotConfigured, psycopg.Error, OSError) as exc:
+        raise _unavailable(exc) from exc
+    provider = own or _select_provider_for_model(model)
     request_id = f"{prefix}-{uuid4().hex}"
     job_id = f"job_{uuid4().hex}"
 
     try:
         with db.connect() as conn:
             with conn.cursor() as cur:
-                if ledger.enforced():
-                    sessions.settle_finished(cur, user_id=api_key["user_id"])
+                if ledger.enforced() and not own:
+                    ledger.settle_finished(cur, user_id=api_key["user_id"])
                     most = 0
                     for unit, count in (
                         ("input_token", _most_input_tokens(payload)), ("output_token", payload.get("max_tokens") or 0)
@@ -1013,10 +1030,10 @@ def _run_inference(api_key: dict, prefix: str, payload: dict) -> tuple[str, dict
                 cur.execute(
                     """
                     INSERT INTO inference_jobs (
-                        job_id, request_id, node_id, model, payload
-                    ) VALUES (%s, %s, %s, %s, %s)
+                        job_id, request_id, node_id, model, payload, deployment_id
+                    ) VALUES (%s, %s, %s, %s, %s, %s)
                     """,
-                    (job_id, request_id, provider["node_id"], model, Json(payload)),
+                    (job_id, request_id, provider["node_id"], model, Json(payload), own and own["deployment_id"]),
                 )
             conn.commit()
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
@@ -1729,12 +1746,16 @@ def claim_work(
             with conn.cursor() as cur:
                 node = _authenticate_node(cur, node_id, digest)
                 now = _now()
+                # A rented machine answers its customer and nobody else. It is
+                # not rested after failures either: they are that customer's
+                # requests, on a machine that customer is paying for.
+                deployment = occupancy.deployment_open(cur, node_id, now)
                 if not (
                     node["accepts_work"] and node["inference_eligible"] and node["ollama_reachable"]
                     and liveness(node["last_heartbeat_at"], now, ttl()) == "online"
                     # One GPU, one workload: a live session has the machine to itself.
-                    and not sessions.node_has_open_session(cur, node_id)
-                    and not reliability.resting_until(cur, node_id, now)
+                    and not occupancy.session_open(cur, node_id)
+                    and (deployment or not reliability.resting_until(cur, node_id, now))
                 ):
                     return JobClaimResponse(job=None, poll_interval_s=interval)
                 lease_until = now + (leases.RENEWABLE if renews else timedelta(seconds=job_lease_s()))
@@ -1749,8 +1770,9 @@ def claim_work(
                     WHERE job_id IN (
                         SELECT job_id FROM inference_jobs
                         WHERE created_at >= %(issued_at)s
+                          AND deployment_id IS NOT DISTINCT FROM %(deployment)s::text
                           AND (
-                              (status = 'queued' AND model = ANY(%(models)s::text[])
+                              (status = 'queued' AND (model = ANY(%(models)s::text[]) OR deployment_id IS NOT NULL)
                                -- An agent that predates embeddings would run
                                -- one as a chat with no messages.
                                AND (%(embeds)s OR payload->>'task' IS DISTINCT FROM 'embed'))
@@ -1771,6 +1793,7 @@ def claim_work(
                         "issued_at": node["issued_at"],
                         "models": node["local_models"] or [],
                         "embeds": embeds,
+                        "deployment": deployment,
                     },
                 )
                 row = cur.fetchone()
@@ -1839,7 +1862,7 @@ def submit_work_result(
                     WHERE job_id = %s
                       AND node_id = %s
                       AND status = 'claimed' AND claimed_at >= %s
-                    RETURNING job_id, request_id, payload, provider_account_id
+                    RETURNING job_id, request_id, payload, provider_account_id, deployment_id
                     """,
                     (
                         terminal,
@@ -1863,7 +1886,8 @@ def submit_work_result(
                         "UPDATE inference_jobs SET status = %s, result_content = %s, error_code = %s WHERE job_id = %s",
                         (terminal, json.dumps(req.embeddings) if usable else "", None if usable else "bad_vectors", job_id),
                     )
-                if row and terminal == "completed":
+                # On a rented machine the time is what is charged for.
+                if row and terminal == "completed" and not row["deployment_id"]:
                     _settle_inference(cur, row, req)
             conn.commit()
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
@@ -1966,8 +1990,12 @@ def _select_provider_for_model(model: str | None = None) -> dict:
                       AND accepts_work = TRUE
                       AND ollama_reachable = TRUE
                       AND last_heartbeat_at IS NOT NULL
+                      -- Rented to one customer, so it answers nobody else.
+                      AND NOT EXISTS (SELECT 1 FROM deployment_hosts h WHERE h.node_id = n.node_id
+                          AND h.ended_at IS NULL AND h.lease_expires_at > %s)
                     ORDER BY last_heartbeat_at DESC
-                    """
+                    """,
+                    (now,),
                 )
                 rows = cur.fetchall()
     except (db.NotConfigured, psycopg.Error, OSError) as exc:
@@ -2408,7 +2436,7 @@ def _require_render_credit(cur: psycopg.Cursor, user_id: str, limit_usd) -> None
         return
     if limit_usd is None:
         raise HTTPException(status_code=422, detail="set a spending limit for this job")
-    sessions.settle_finished(cur, user_id=user_id)
+    ledger.settle_finished(cur, user_id=user_id)
     ledger.require(cur, user_id, round(float(limit_usd) * 1_000_000), "that spending limit")
 
 
@@ -3011,6 +3039,7 @@ def claim_render_frame(
     node_id: str,
     renews: bool = False,
     media: bool = False,
+    upscale: bool = False,
     authorization: str | None = Header(default=None),
 ):
     """Hand this node at most one frame, or nothing.
@@ -3048,7 +3077,8 @@ def claim_render_frame(
                 if not (
                     node["accepts_work"] and node["render_eligible"] and (node_blender or media)
                     and liveness(node["last_heartbeat_at"], now, ttl()) == "online"
-                    and not sessions.node_has_open_session(cur, node_id)
+                    and not occupancy.session_open(cur, node_id)
+                    and not occupancy.deployment_open(cur, node_id, now)
                     and not reliability.resting_until(cur, node_id, now)
                 ):
                     return RenderClaimResponse(frame=None, poll_interval_s=interval)
@@ -3070,7 +3100,8 @@ def claim_render_frame(
                         JOIN users u ON u.user_id = j.user_id
                         WHERE j.status = 'queued'
                           AND u.render_enabled
-                          AND CASE WHEN j.engine = 'ffmpeg' THEN %(media)s
+                          AND CASE WHEN j.engine = 'ffmpeg'
+                              THEN %(media)s AND (%(upscale)s OR j.preset IS DISTINCT FROM 'upscale-2x')
                               ELSE split_part(j.blender_version, '.', 1)
                               || '.' || split_part(j.blender_version, '.', 2)
                               = %(blender_series)s::text END
@@ -3093,6 +3124,7 @@ def claim_render_frame(
                         "lease_until": lease_until,
                         "blender_series": _version_series(node_blender) if node_blender else None,
                         "media": media,
+                        "upscale": upscale,
                         "vram": matching.usable_vram_mb(node),
                         "max_attempts": max_frame_attempts(),
                     },

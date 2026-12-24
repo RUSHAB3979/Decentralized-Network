@@ -17,11 +17,25 @@ No real money moves. These are records in test credits.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 
 import psycopg
 from fastapi import HTTPException
 
 from orchestrator.deps import max_frame_attempts
+
+
+# Work that is paid by time ends without a last message when a machine loses
+# power. Each such feature registers here how to charge for it, and how much of
+# the balance its running work can still cost.
+SETTLERS: list[Callable[..., None]] = []
+PROMISES: list[Callable[[psycopg.Cursor, str], int]] = []
+
+
+def settle_finished(cur: psycopg.Cursor, *, user_id: str | None = None, provider_account_id: str | None = None) -> None:
+    """Charge for everything that has ended. Call it before showing a balance."""
+    for settler in SETTLERS:
+        settler(cur, user_id=user_id, provider_account_id=provider_account_id)
 
 
 def fee_basis_points() -> int:
@@ -170,7 +184,7 @@ def balance(cur: psycopg.Cursor, user_id: str) -> int:
 
 
 def available(cur: psycopg.Cursor, user_id: str) -> int:
-    """Balance that is not already promised to a render that still has work left."""
+    """Balance that is not already promised to work that is still running."""
     cur.execute(
         """
         SELECT COALESCE(SUM(GREATEST(0, (j.spending_limit_usd * 1000000)::bigint - COALESCE((
@@ -185,7 +199,7 @@ def available(cur: psycopg.Cursor, user_id: str) -> int:
         """,
         (user_id, max_frame_attempts()),
     )
-    promised = cur.fetchone()["promised"]
+    promised = cur.fetchone()["promised"] + sum(promise(cur, user_id) for promise in PROMISES)
     return balance(cur, user_id) - promised
 
 

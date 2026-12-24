@@ -39,7 +39,12 @@ a = Analysis(
     [str(PROJECT_ROOT / "agent" / "app.py")],
     pathex=[str(PROJECT_ROOT)],
     binaries=[],
-    datas=[(str(DESKTOP_BUNDLE), "agent/ui/web"), *WEBVIEW_DATAS],
+    datas=[
+        (str(DESKTOP_BUNDLE), "agent/ui/web"),
+        # Without it the packaged app never offers upscaling, and says nothing.
+        (str(PROJECT_ROOT / "agent" / "runtime" / "ArtCNN_C4F16.glsl"), "agent/runtime"),
+        *WEBVIEW_DATAS,
+    ],
     # All three are selected at runtime by string, never imported statically:
     # pystray picks its backend from the platform, and pywebview's guilib walks
     # a list of import_* functions. Static analysis finds none of them.

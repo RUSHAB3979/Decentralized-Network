@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -211,3 +213,78 @@ def test_the_size_limit_counts_all_frames_together(tmp_path, monkeypatch):
     with pytest.raises(media.MediaError, match="size limit"):
         join(frames)
     assert len(join.asked) < 4
+
+
+# ------------------------------------------------------------------ upscaling
+
+
+@pytest.fixture(scope="module")
+def can_upscale():
+    if not media.upscales(Path(FFMPEG)):
+        pytest.skip("no graphics card here that FFmpeg can upscale on")
+
+
+def psnr(tmp_path, data, reference):
+    (tmp_path / "big.mp4").write_bytes(data)
+    done = subprocess.run(
+        [FFMPEG, "-hide_banner", "-i", str(tmp_path / "big.mp4"), "-i", str(reference), "-lavfi", "psnr", "-f", "null", "-"],
+        check=True, capture_output=True, text=True, timeout=60,
+    )
+    return float(re.search(r" y:([0-9.]+)", done.stderr)[1])
+
+
+def test_upscaling_doubles_the_size_and_beats_plain_stretching(tmp_path, can_upscale):
+    """The right size proves nothing: the filter also delivers it without the network."""
+    drawing = "color=c=0x305080:s=960x540:r=10:d=1,drawgrid=w=47:h=31:t=3:c=white,drawgrid=w=90:h=70:t=2:c=0xe07050,rotate=0.2"
+    sharp, small = tmp_path / "sharp.mkv", tmp_path / "small.mkv"
+    for source, target, change in ((["-f", "lavfi", "-i", drawing], sharp, "null"), (["-i", str(sharp)], small, "scale=480:270")):
+        subprocess.run([FFMPEG, "-v", "error", "-y", *source, "-vf", change, "-pix_fmt", "yuv420p", "-c:v", "libx264", "-qp", "0", str(target)],
+                       check=True, timeout=30)
+    data, _ = convert(small.read_bytes(), media.UPSCALE)
+    assert shape(tmp_path, data) == "h264,960,540"
+    plain = subprocess.run(
+        [FFMPEG, "-v", "error", "-i", str(small), "-vf", "scale=960:540:flags=lanczos", "-c:v", "libx264", "-preset", "medium",
+         "-crf", "21", "-f", "matroska", "-"], check=True, capture_output=True, timeout=30,
+    ).stdout
+    assert psnr(tmp_path, data, sharp) > psnr(tmp_path, plain, sharp) + 0.5
+
+
+def test_a_picture_stored_as_rgb_still_goes_through_the_network(tmp_path, can_upscale):
+    """The network reads brightness. An RGB picture has none, so it would be skipped silently."""
+    runs = []
+    for network in (media.UPSCALER.name, None):
+        shutil.copyfile(media.UPSCALER, tmp_path / media.UPSCALER.name)
+        runs.append(subprocess.run(
+            [FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=1,format=gbrp", "-frames:v", "1",
+             "-vf", media._upscale_filter(network), "-f", "rawvideo", "-"], cwd=tmp_path, check=True, capture_output=True, timeout=60,
+        ).stdout)
+    assert runs[0] != runs[1]
+
+
+def test_a_network_that_does_not_run_fails_the_job(tmp_path, can_upscale, monkeypatch):
+    broken = tmp_path / "ArtCNN_C4F16.glsl"
+    broken.write_text(media.UPSCALER.read_text(encoding="utf-8").replace("void hook()", "void hook() { nonsense(); }\nvoid other()"), encoding="utf-8")
+    source = clip(tmp_path / "in.mp4", size="320x180", seconds=1)
+    monkeypatch.setattr(media, "upscales", lambda _ffmpeg: True)
+    monkeypatch.setattr(media, "UPSCALER", broken)
+    with pytest.raises(media.MediaError):
+        convert(source, media.UPSCALE)
+
+
+def test_a_machine_is_not_offered_for_upscaling_when_the_network_changes_nothing(tmp_path, monkeypatch):
+    real = media._upscale_filter
+    monkeypatch.setattr(media, "_upscale_filter", lambda _network: real(None))
+    assert media.upscales.__wrapped__(Path(FFMPEG)) is False
+
+
+def test_a_software_graphics_driver_does_not_count(monkeypatch):
+    pictures = iter([b"a" * (640 * 360 * 3 // 2), b"b" * (640 * 360 * 3 // 2)])
+    log = b"[Vulkan] Using device: llvmpipe (LLVM 21.1.0, 256 bits)"
+    monkeypatch.setattr(media.subprocess, "run", lambda *_a, **_k: subprocess.CompletedProcess([], 0, next(pictures), log))
+    assert media.upscales.__wrapped__(Path(FFMPEG)) is False
+
+
+def test_a_video_that_is_already_large_is_refused_by_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(media, "upscales", lambda _ffmpeg: True)
+    with pytest.raises(media.AlreadyLarge):
+        convert(clip(tmp_path / "in.mp4", size="2560x1440", seconds=1), media.UPSCALE)

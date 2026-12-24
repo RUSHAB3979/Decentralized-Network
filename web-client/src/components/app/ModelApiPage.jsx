@@ -16,10 +16,12 @@ import {
   Plus,
   RefreshCw,
   Server,
+  ServerCog,
   ShieldCheck,
   Trash2,
   TriangleAlert,
 } from 'lucide-react';
+import ModelDeployments from './ModelDeployments';
 import { fetchProviderNodes } from '../../services/api';
 import { storedToken } from '../../services/authApi';
 import { useSession } from '../../hooks/useSession';
@@ -36,6 +38,7 @@ import {
 const TABS = [
   { id: 'setup', label: 'Setup', icon: Gauge },
   { id: 'keys', label: 'API keys', icon: KeyRound },
+  { id: 'own', label: 'Your own machine', icon: ServerCog },
   { id: 'playground', label: 'Playground', icon: Play },
   { id: 'usage', label: 'Usage', icon: Activity },
   { id: 'docs', label: 'Quickstart', icon: BookOpen },
@@ -257,6 +260,7 @@ export default function ModelApiPage({ onNavigate }) {
       <div className="mt-6">
         {activeTab === 'setup' && <SetupTab gatewayReady={gatewayStatus === 'ok'} provider={provider} apiKey={apiKey} models={models} onOpenKeys={() => setActiveTab('keys')} />}
         {activeTab === 'keys' && <ApiKeysTab keys={keys} apiKey={apiKey} onUseKey={useKey} onCreate={create} onRevoke={revoke} busy={busy} error={error} />}
+        {activeTab === 'own' && <ModelDeployments />}
         {activeTab === 'playground' && <PlaygroundTab apiKey={apiKey} models={models} onUsageChanged={refreshUsage} />}
         {activeTab === 'usage' && <UsageTab usage={usage} apiKey={apiKey} />}
         {activeTab === 'docs' && <DocsTab model={selectedModel} />}

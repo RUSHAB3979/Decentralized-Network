@@ -10,7 +10,7 @@ import httpx
 
 from agent import __version__, identity
 from agent.enrolment import Enrolment
-from agent.runtime import blender
+from agent.runtime import blender, hosted_model
 from agent.state import Link, ProviderState
 from agent.telemetry import Telemetry, snapshot
 
@@ -93,6 +93,7 @@ def metrics_payload(telemetry: Telemetry) -> dict:
         # permission to. An operator sets provider_nodes.session_eligible.
         "session_profiles": telemetry.sessions.titles,
         "session_encoder": telemetry.sessions.encoder,
+        "model_space_mb": hosted_model.space_mb(),
     }
 
 

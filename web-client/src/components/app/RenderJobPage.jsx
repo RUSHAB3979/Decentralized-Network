@@ -357,7 +357,7 @@ const RenderJobPage = ({ fileId, onNavigate }) => {
             <Clapperboard className="h-3.5 w-3.5" /> Render and video
           </div>
           <h1 className="mt-3 display text-2xl  text-slate-100 sm:text-[2.1rem]">{kind === 'video' ? 'Convert a video' : 'Create a Blender render job'}</h1>
-          <p className="mt-3 max-w-2xl text-sm leading-6 text-slate-400">{kind === 'video' ? 'Get an MP4 that plays almost everywhere. It is never enlarged, and location data is removed.' : 'Each frame is rendered separately, so one failed frame does not restart the rest.'}</p>
+          <p className="mt-3 max-w-2xl text-sm leading-6 text-slate-400">{kind === 'video' ? 'Get an MP4 that plays almost everywhere, or upscale it to double size. Location data is removed.' : 'Each frame is rendered separately, so one failed frame does not restart the rest.'}</p>
         </div>
         <span className="rounded-full border border-emerald-300/15 bg-emerald-300/[0.04] px-3 py-1.5 text-[13px] font-medium text-emerald-300">{fileId ? 'No upload needed' : 'Live API · direct upload'}</span>
       </div>
@@ -400,6 +400,9 @@ const RenderJobPage = ({ fileId, onNavigate }) => {
 
             {kind === 'video' && (
               <label className="app-field mt-6"><span>Convert to</span><select value={preset} onChange={(event) => setPreset(event.target.value)}>{Object.entries(VIDEO_PRESETS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
+            )}
+            {kind === 'video' && preset === 'upscale-2x' && (
+              <p className="mt-3 text-sm leading-6 text-slate-400">A small neural network redraws the edges at twice the size. It is made for animation and 3D renders up to 1080p, and gains little on camera footage.</p>
             )}
             {kind === 'blender' && <><div className="mt-6 grid gap-5 sm:grid-cols-2">
               <label className="app-field"><span>Blender version</span><select value={version} onChange={(event) => setVersion(event.target.value)}><option value="4.5">Blender 4.5 LTS</option><option value="4.3">Blender 4.3</option><option value="4.2">Blender 4.2 LTS</option><option value="3.6">Blender 3.6 LTS</option></select></label>

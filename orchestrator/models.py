@@ -115,6 +115,9 @@ class Metrics(Strict):
     )
     session_encoder: str | None = Field(default=None, max_length=64)
 
+    # Disk space the owner offers for customers' models. See deployments.py.
+    model_space_mb: int = Field(default=0, ge=0, le=100_000_000)
+
 
 class RegisterRequest(Strict):
     node_id: str = NODE_ID
@@ -670,7 +673,7 @@ class RenderJobCreateRequest(RenderOptions):
 class MediaOptions(Strict):
     """Convert one video. The preset is a name; the agent builds the command."""
 
-    preset: Literal["mp4-1080p", "mp4-720p", "hevc-1080p"]
+    preset: Literal["mp4-1080p", "mp4-720p", "hevc-1080p", "upscale-2x"]
     spending_limit_usd: float | None = Field(default=None, ge=0, le=100_000)
 
 

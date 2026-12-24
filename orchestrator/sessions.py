@@ -27,7 +27,7 @@ from fastapi import APIRouter, Header, HTTPException, Path, Query
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
-from orchestrator import db, deps, ice, ledger, limits, reliability
+from orchestrator import db, deps, ice, ledger, limits, occupancy, reliability
 from orchestrator.liveness import liveness
 from orchestrator.models import Strict
 
@@ -231,6 +231,9 @@ def settle_finished(cur: psycopg.Cursor, *, user_id: str | None = None, provider
         _settle_if_ended(cur, row, now)
 
 
+ledger.SETTLERS.append(settle_finished)
+
+
 def _view(row: dict, now: datetime, *, connection: bool = False) -> SessionView:
     current, reason = state(row, now)
     seconds = billable_seconds(row)
@@ -336,7 +339,7 @@ def create_session(req: SessionCreateRequest, authorization: Auth = None):
             rate = ledger.price(cur, "session", "second")
             hourly = ledger.amount(3600, rate["amount_micros"], rate["per_units"])
             if ledger.enforced():
-                settle_finished(cur, user_id=user["user_id"])
+                ledger.settle_finished(cur, user_id=user["user_id"])
                 ledger.require(cur, user["user_id"], ledger.amount(req.max_minutes * 60, hourly, 3600), "a session this long")
             cur.execute(
                 """
@@ -543,25 +546,6 @@ def _held(cur: psycopg.Cursor, session_id: str, node_id: str, authorization: str
     return row
 
 
-def node_has_open_session(cur: psycopg.Cursor, node_id: str) -> bool:
-    """Whether a session still occupies this machine. Checked by every claim."""
-    cur.execute("SELECT 1 FROM live_sessions WHERE node_id = %s AND cleaned_at IS NULL", (node_id,))
-    return cur.fetchone() is not None
-
-
-def _node_has_batch_work(cur: psycopg.Cursor, node_id: str, now: datetime) -> bool:
-    cur.execute(
-        """
-        SELECT 1 FROM inference_jobs WHERE node_id = %(n)s AND status = 'claimed' AND lease_expires_at > %(t)s
-        UNION ALL
-        SELECT 1 FROM render_frames WHERE node_id = %(n)s AND status = 'claimed' AND lease_expires_at > %(t)s
-        LIMIT 1
-        """,
-        {"n": node_id, "t": now},
-    )
-    return cur.fetchone() is not None
-
-
 @router.post("/providers/sessions/claim", response_model=SessionClaimResponse)
 def claim_session(node_id: NodeId, authorization: Auth = None):
     interval = deps.claim_poll_interval_s()
@@ -579,7 +563,7 @@ def claim_session(node_id: NodeId, authorization: Auth = None):
             if (
                 not (node["accepts_work"] and node["session_eligible"])
                 or liveness(node["last_heartbeat_at"], now, deps.ttl()) != "online"
-                or _node_has_batch_work(cur, node_id, now)
+                or occupancy.batch_work(cur, node_id, now) or occupancy.deployment_open(cur, node_id, now)
                 or reliability.resting_until(cur, node_id, now)
             ):
                 return SessionClaimResponse(poll_interval_s=interval)

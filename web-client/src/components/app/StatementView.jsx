@@ -1,7 +1,7 @@
 import React from 'react';
 import { formatDuration, formatMoney } from '../../services/sessionApi';
 
-const WORK = { inference: 'Model APIs', render: 'Rendering', session: 'Live sessions' };
+const WORK = { inference: 'Model APIs', render: 'Rendering', session: 'Live sessions', deployment: 'Your own models' };
 const ENTRY = {
   customer_charge: ['Charge', -1], customer_refund: ['Refund', 1], credit_grant: ['Test credit added', 1],
   provider_earning: ['Earned', 1], provider_reversal: ['Taken back after a refund', -1],

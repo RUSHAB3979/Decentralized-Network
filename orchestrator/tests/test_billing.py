@@ -347,5 +347,20 @@ def test_a_video_goes_only_to_a_machine_that_can_convert_it(kit, monkeypatch):
     assert kit.client.get(f"/v1/render/jobs/{job}", headers=kit.user).json()["status"] == "completed"
 
 
+def test_upscaling_waits_for_a_machine_that_proved_it_can(kit, monkeypatch):
+    """An agent from before upscaling does not say so, and must not be given one."""
+    monkeypatch.setattr(main, "_render_storage", Bucket)
+    kit.sql("UPDATE users SET render_enabled = TRUE")
+    kit.sql("UPDATE provider_nodes SET render_eligible = TRUE, blender_version = '4.3.1', last_heartbeat_at = now()")
+    made = kit.client.post("/v1/media/jobs", json={"preset": "upscale-2x", "source_bytes": 5000}, headers=kit.user)
+    kit.client.post(f"/v1/render/jobs/{made.json()['job_id']}/uploaded", headers=kit.user)
+
+    def claim(**extra):
+        return kit.client.post("/providers/render/claim", params={"node_id": NODE_ID, **extra}, headers=kit.token).json()["frame"]
+
+    assert claim(media=True) is None and claim(upscale=True) is None
+    assert claim(media=True, upscale=True)["preset"] == "upscale-2x"
+
+
 def test_a_made_up_preset_is_refused(kit):
     assert kit.client.post("/v1/media/jobs", json={"preset": "-i /etc/passwd", "source_bytes": 1}, headers=kit.user).status_code == 422

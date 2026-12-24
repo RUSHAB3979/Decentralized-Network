@@ -8,6 +8,12 @@ no playlist types in it, and the only protocol allowed is a plain local file.
 This is not a sandbox. A bug in FFmpeg's own decoders is still a bug on this
 machine, which is why media work needs the same owner approval as rendering.
 
+Upscaling runs a small neural network, ArtCNN (MIT licence, its text is in the
+file), on the graphics card through FFmpeg's libplacebo filter. When a network
+does not run, that filter still delivers a video of the right size, only plainly
+stretched. So upscales() compares pictures with and without the network before
+this machine offers it, and a job fails if the filter reports any problem.
+
 The command is built here from a preset name. Nothing the server or customer
 sends becomes a command-line argument.
 """
@@ -32,6 +38,8 @@ from agent.runtime import blender
 from agent.sessions.launcher import Contained, LaunchError
 
 PROBE_TIMEOUT_S = 30.0
+# The driver compiles the network the first time, which can take a while.
+UPSCALE_PROBE_TIMEOUT_S = 120.0
 TIMEOUT_S = 6 * 60 * 60.0
 MAX_OUTPUT_BYTES = 2 * 1024 * 1024 * 1024  # The orchestrator refuses more.
 SAFE_INPUT = [
@@ -44,6 +52,12 @@ PRESETS = {
     "mp4-720p": ("h264", 1280, 720),
     "hevc-1080p": ("hevc", 1920, 1080),
 }
+UPSCALE = "upscale-2x"
+UPSCALER = Path(__file__).with_name("ArtCNN_C4F16.glsl")
+# Twice this is the largest picture the hardware H.264 encoders take.
+UPSCALE_MAX_EDGES = (2048, 1152)
+# Vulkan also "works" on these, at a few frames a minute.
+SOFTWARE_VULKAN = ("llvmpipe", "lavapipe", "swiftshader", "basic render")
 JOIN_SPEEDS = {"join-24": 24, "join-25": 25, "join-30": 30, "join-60": 60}
 MAX_FRAMES = 2_000  # The orchestrator's own limit for one render.
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -57,6 +71,10 @@ QUALITY = {
 
 class MediaError(RuntimeError):
     """The file could not be converted."""
+
+
+class AlreadyLarge(MediaError):
+    """The video is too large to double. The customer sees this name's text."""
 
 
 def tools() -> tuple[Path, Path] | None:
@@ -94,6 +112,57 @@ def encoder(ffmpeg: Path, family: str) -> str | None:
 def available() -> bool:
     found = tools()
     return bool(found and encoder(found[0], "h264") and encoder(found[0], "hevc"))
+
+
+def _upscale_filter(network: str | None) -> str:
+    """Double the size. `network` is a file name in FFmpeg's working directory.
+
+    A bare name on purpose: a Windows path has colons and backslashes, which
+    mean something else inside a filter.
+    """
+    return (
+        # The network works on brightness, so a picture stored as RGB would skip it.
+        "format=yuv420p|yuv422p|yuv444p|yuv420p10|yuv422p10|yuv444p10,"
+        "libplacebo=w=iw*2:h=ih*2"
+        + (f":custom_shader_path={network}" if network else "")
+        + ":colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p"
+    )
+
+
+@cache
+def upscales(ffmpeg: Path) -> bool:
+    """Whether the network really runs here, on a real graphics card."""
+    pictures = []
+    with tempfile.TemporaryDirectory(prefix="gpu-provider-media-") as folder:
+        try:
+            shutil.copyfile(UPSCALER, Path(folder) / UPSCALER.name)
+            for network in (UPSCALER.name, None):
+                done = subprocess.run(
+                    [str(ffmpeg), "-hide_banner", "-nostdin", "-v", "verbose", "-f", "lavfi",
+                     "-i", "testsrc2=size=320x180:rate=1", "-frames:v", "1", "-vf", _upscale_filter(network),
+                     "-f", "rawvideo", "-"],
+                    cwd=folder, capture_output=True, timeout=UPSCALE_PROBE_TIMEOUT_S, check=False,
+                    creationflags=winproc.CREATE_NO_WINDOW,
+                )
+                log = done.stderr.decode("utf-8", "replace").lower()
+                if done.returncode != 0 or any(name in log for name in SOFTWARE_VULKAN):
+                    return False
+                pictures.append(done.stdout)
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return len(pictures[0]) == 640 * 360 * 3 // 2 and pictures[0] != pictures[1]
+
+
+def picture_size(ffprobe: Path, path: Path) -> tuple[int, int]:
+    argv = [
+        str(ffprobe), "-v", "error", *SAFE_INPUT, "-select_streams", "v:0",
+        "-show_entries", "stream=width,height", "-of", "json", str(path),
+    ]
+    try:
+        found = json.loads(winproc.run(argv, timeout=PROBE_TIMEOUT_S, check=False).stdout or "{}")["streams"][0]
+        return int(found["width"]), int(found["height"])
+    except (OSError, subprocess.SubprocessError, KeyError, IndexError, ValueError) as exc:
+        raise MediaError("the size of the picture could not be read") from exc
 
 
 def inspect(ffprobe: Path, path: Path, *, untrusted: bool) -> tuple[float, bool]:
@@ -158,11 +227,13 @@ def count_pictures(ffprobe: Path, path: Path) -> int:
 
 
 def command(ffmpeg: Path, source: Path, output: Path, preset: str) -> list[str]:
-    if preset not in PRESETS:
+    if preset == UPSCALE:
+        codec, fit = _codec(ffmpeg, "h264"), _upscale_filter(UPSCALER.name)
+    elif preset in PRESETS:
+        family, wide, high = PRESETS[preset]
+        codec, fit = _codec(ffmpeg, family), _fit(wide, high)
+    else:
         raise MediaError("this machine does not know that preset")
-    family, wide, high = PRESETS[preset]
-    codec = _codec(ffmpeg, family)
-    fit = _fit(wide, high)
     return [
         str(ffmpeg), "-hide_banner", "-nostdin", "-v", "error", "-y", *SAFE_INPUT, "-i", str(source),
         "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1", "-vf", fit,
@@ -235,9 +306,18 @@ def transcode(
         if not has_picture:
             raise MediaError("the file has no video in it")
         argv = command(ffmpeg, source, output, preset)
+        if preset == UPSCALE:
+            if not upscales(ffmpeg):
+                raise MediaError("this machine cannot upscale")
+            edges = picture_size(ffprobe, source)
+            if max(edges) > UPSCALE_MAX_EDGES[0] or min(edges) > UPSCALE_MAX_EDGES[1]:
+                raise AlreadyLarge(f"the video is already {edges[0]}x{edges[1]}")
+            shutil.copyfile(UPSCALER, work / UPSCALER.name)
         started = time.monotonic()
         _run(argv, work, cancel)
         seconds = time.monotonic() - started
+        if preset == UPSCALE and "libplacebo" in (work / "ffmpeg.log").read_text("utf-8", "replace"):
+            raise MediaError(f"the network did not run: {blender._last_log_line(work / 'ffmpeg.log')[:300]}")
         # FFmpeg exits 0 on a damaged file it gave up on halfway, and when it
         # reaches the size limit. Both look like success until someone watches.
         got, _ = inspect(ffprobe, output, untrusted=False)
