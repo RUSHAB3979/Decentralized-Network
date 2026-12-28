@@ -16,7 +16,7 @@
 # Windows only. On Linux, install GStreamer 1.24 or newer with its Python
 # bindings from the distribution, and point SESSION_PYTHON at a Python that can
 # import them.
-gstreamer-libs==1.28.9; sys_platform == "win32"
+gstreamer-libs==1.28.10; sys_platform == "win32"
 gstreamer-plugins==1.28.9; sys_platform == "win32"
 gstreamer-plugins-libs==1.28.9; sys_platform == "win32"
 gstreamer-ext-runtime==1.28.9; sys_platform == "win32"
